@@ -576,10 +576,13 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       return;
     }
 
-    final edgeStr = await bind.sessionGetOption(
-        sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarEdge);
-    final savedFraction = await bind.sessionGetOption(
-        sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarFraction);
+    final edgeStr = (await bind.sessionGetOption(
+            sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarEdge)) ??
+        '';
+    final savedFraction = (await bind.sessionGetOption(
+            sessionId: widget.ffi.sessionId,
+            arg: kOptionRemoteMenubarFraction)) ??
+        '';
     if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
 
     final nextEdge =
