@@ -3154,13 +3154,13 @@ mod tests {
 
     #[test]
     fn builtin_and_relay_server_options_default_to_disabled() {
-        assert!(!option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, ""));
-        assert!(!option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "N"));
-        assert!(option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "Y"));
+        assert!(!config::option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, ""));
+        assert!(!config::option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "N"));
+        assert!(config::option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "Y"));
 
-        assert!(!option2bool(keys::OPTION_ALLOW_RELAY_SERVER, ""));
-        assert!(!option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "N"));
-        assert!(option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "Y"));
+        assert!(!config::option2bool(keys::OPTION_ALLOW_RELAY_SERVER, ""));
+        assert!(!config::option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "N"));
+        assert!(config::option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "Y"));
     }
 
     #[test]
