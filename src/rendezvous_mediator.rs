@@ -1939,16 +1939,19 @@ mod tests {
         struct AllowRelayGuard;
         impl Drop for AllowRelayGuard {
             fn drop(&mut self) {
-                config::OVERWRITE_SETTINGS
+                hbb_common::config::OVERWRITE_SETTINGS
                     .write()
                     .unwrap()
                     .remove(base::config::keys::OPTION_ALLOW_RELAY_SERVER);
             }
         }
-        config::OVERWRITE_SETTINGS.write().unwrap().insert(
-            base::config::keys::OPTION_ALLOW_RELAY_SERVER.to_owned(),
-            "Y".to_owned(),
-        );
+        hbb_common::config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert(
+                base::config::keys::OPTION_ALLOW_RELAY_SERVER.to_owned(),
+                "Y".to_owned(),
+            );
         let _allow_relay = AllowRelayGuard;
 
         assert!(mediator.check_relay_request(&reported, now).is_ok());
