@@ -352,7 +352,7 @@ impl RendezvousMediator {
                 && !crate::platform::installing_service()
             {
                 let mut futs = Vec::new();
-                let servers = Config::get_rendezvous_servers();
+                let servers = crate::get_active_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
                 for host in servers.clone() {
@@ -812,7 +812,9 @@ impl RendezvousMediator {
         }
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
         let relay_server = self.get_relay_server(fla.relay_server.clone());
-        remember_reported_relay(&relay_server, Instant::now());
+        if !relay_server.is_empty() {
+            remember_reported_relay(&relay_server, Instant::now());
+        }
         let relay = use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
         let meta = connection_meta(
@@ -844,6 +846,10 @@ impl RendezvousMediator {
             } else {
                 return Ok(());
             }
+        }
+        if !crate::is_relay_server_allowed() {
+            log::debug!("Relay server is disabled, skipping intranet relay fallback");
+            return Ok(());
         }
         let uuid = Uuid::new_v4().to_string();
         self.create_relay(
@@ -1141,10 +1147,12 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
-            || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
+        let allow_relay = crate::is_relay_server_allowed();
+        let relay_v4 = allow_relay
+            && (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+                || Config::get_nat_type() == NatType::SYMMETRIC as i32
+                || relay
+                || (config::is_disable_tcp_listen() && ph.udp_port <= 0));
         let punch_udp = !relay_v4 && ph.udp_port > 0;
         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
@@ -1161,7 +1169,9 @@ impl RendezvousMediator {
             .await;
         }
         let relay_server = self.get_relay_server(ph.relay_server);
-        remember_reported_relay(&relay_server, Instant::now());
+        if !relay_server.is_empty() {
+            remember_reported_relay(&relay_server, Instant::now());
+        }
         // for ensure, websocket go relay directly
         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
         // built above rides along on the relay request, and ICE probes the candidate pairs rather
@@ -1373,6 +1383,9 @@ impl RendezvousMediator {
     }
 
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
+        if !crate::is_relay_server_allowed() {
+            return String::new();
+        }
         let mut relay_server = Config::get_option("relay-server");
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
@@ -1384,6 +1397,9 @@ impl RendezvousMediator {
     }
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
+        if !crate::is_relay_server_allowed() {
+            bail!("relay server is disabled in settings");
+        }
         crate::common::check_relay_uuid(&rr.uuid)?;
         if !is_reported_relay(&rr.relay_server, now)
             && check_port(&rr.relay_server, config::RELAY_PORT)

@@ -85,6 +85,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   var _enableRecordSession = false;
   var _enableHardwareCodec = false;
   var _allowWebSocket = false;
+  var _allowBuiltinServer = false;
+  var _allowRelayServer = false;
   var _autoRecordIncomingSession = false;
   var _autoRecordOutgoingSession = false;
   var _allowAutoDisconnect = false;
@@ -123,6 +125,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     _enableHardwareCodec = option2bool(kOptionEnableHwcodec,
         bind.mainGetOptionSync(key: kOptionEnableHwcodec));
     _allowWebSocket = mainGetBoolOptionSync(kOptionAllowWebSocket);
+    _allowBuiltinServer = mainGetBoolOptionSync(kOptionAllowBuiltinServer);
+    _allowRelayServer = mainGetBoolOptionSync(kOptionAllowRelayServer);
     _allowInsecureTlsFallback =
         mainGetBoolOptionSync(kOptionAllowInsecureTLSFallback);
     _disableUdp = bind.mainGetOptionSync(key: kOptionDisableUdp) == 'Y';
@@ -776,6 +780,36 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                     setState(callback);
                   });
                 }),
+          if (!disabledSettings && !_hideNetwork && !_hideServer && !isWeb)
+            SettingsTile.switchTile(
+              title: Text(translate('Use built-in public server')),
+              initialValue: _allowBuiltinServer,
+              onToggle: isOptionFixed(kOptionAllowBuiltinServer)
+                  ? null
+                  : (v) async {
+                      await mainSetBoolOption(kOptionAllowBuiltinServer, v);
+                      final newValue =
+                          await mainGetBoolOption(kOptionAllowBuiltinServer);
+                      setState(() {
+                        _allowBuiltinServer = newValue;
+                      });
+                    },
+            ),
+          if (!disabledSettings && !_hideNetwork && !_hideServer && !isWeb)
+            SettingsTile.switchTile(
+              title: Text(translate('Allow relay server')),
+              initialValue: _allowRelayServer,
+              onToggle: isOptionFixed(kOptionAllowRelayServer)
+                  ? null
+                  : (v) async {
+                      await mainSetBoolOption(kOptionAllowRelayServer, v);
+                      final newValue =
+                          await mainGetBoolOption(kOptionAllowRelayServer);
+                      setState(() {
+                        _allowRelayServer = newValue;
+                      });
+                    },
+            ),
           if (!_hideNetwork && !_hideProxy)
             SettingsTile(
                 title: Text(translate('Socks5/Http(s) Proxy')),

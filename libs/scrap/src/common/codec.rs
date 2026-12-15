@@ -772,14 +772,14 @@ impl Decoder {
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
+            let images = decoder.decode(&h264.data)?;
+            if let Some(last_image) = images.last() {
+                if last_image.to_fmt(rgb, i420).is_ok() {
                     ret = true;
                 }
             }
         }
-        return Ok(ret);
+        Ok(ret)
     }
 
     #[cfg(feature = "vram")]
@@ -937,10 +937,10 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
         (1600, 900, 1500),   // HD+, 1440k pixels
         (1920, 1080, 2073),  // 1080p, 2073k pixels
         (2048, 1080, 2200),  // 2K DCI, 2211k pixels
-        (2560, 1440, 3000),  // 2K QHD, 3686k pixels
-        (3440, 1440, 4000),  // UWQHD, 4953k pixels
-        (3840, 2160, 5000),  // 4K UHD, 8294k pixels
-        (7680, 4320, 12000), // 8K UHD, 33177k pixels
+        (2560, 1440, 4000),  // 2K QHD, 3686k pixels
+        (3440, 1440, 5500),  // UWQHD, 4953k pixels
+        (3840, 2160, 8000),  // 4K UHD, 8294k pixels
+        (7680, 4320, 20000), // 8K UHD, 33177k pixels
     ];
     let pixels = width * height;
 
@@ -984,7 +984,7 @@ pub fn codec_thread_num(limit: usize) -> usize {
         info = format!("cpu usage: {:?}", percent);
         if let Some(pecent) = percent {
             if pecent < 100.0 {
-                res = ((100.0 - pecent) * (max as f64) / 200.0).round() as usize;
+                res = ((100.0 - pecent) * (max as f64) * 0.75 / 100.0).round() as usize;
             }
         }
     }
@@ -994,30 +994,13 @@ pub fn codec_thread_num(limit: usize) -> usize {
         // https://man7.org/linux/man-pages/man3/getloadavg.3.html
         let avg = s.load_average();
         info = format!("cpu loadavg: {}", avg.one);
-        res = (((max as f64) - avg.one) * 0.5).round() as usize;
+        res = (((max as f64) - avg.one).max(0.0) * 0.75).round() as usize;
     }
-    res = std::cmp::min(res, max / 2);
-    res = std::cmp::min(res, memory as usize / 2);
-    //  Use common thread count
-    res = match res {
-        _ if res >= 64 => 64,
-        _ if res >= 32 => 32,
-        _ if res >= 16 => 16,
-        _ if res >= 8 => 8,
-        _ if res >= 4 => 4,
-        _ if res >= 2 => 2,
-        _ => 1,
-    };
-    // https://aomedia.googlesource.com/aom/+/refs/heads/main/av1/av1_cx_iface.c#677
-    // https://aomedia.googlesource.com/aom/+/refs/heads/main/aom_util/aom_thread.h#26
-    // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp8/vp8_cx_iface.c#148
-    // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp9/vp9_cx_iface.c#190
-    // https://github.com/FFmpeg/FFmpeg/blob/7c16bf0829802534004326c8e65fb6cdbdb634fa/libavcodec/pthread.c#L65
-    // https://github.com/FFmpeg/FFmpeg/blob/7c16bf0829802534004326c8e65fb6cdbdb634fa/libavcodec/pthread_internal.h#L26
-    // libaom: MAX_NUM_THREADS = 64
-    // libvpx: MAX_NUM_THREADS = 64
-    // ffmpeg: MAX_AUTO_THREADS = 16
-    res = std::cmp::min(res, limit);
+    let cpu_cap = ((max * 3) / 4).max(1);
+    let mem_cap = (memory as usize).max(2);
+    res = std::cmp::min(res, cpu_cap);
+    res = std::cmp::min(res, mem_cap);
+    res = res.clamp(1, limit);
     // avoid frequent log
     let log = match THREAD_LOG_TIME.lock().unwrap().clone() {
         Some(instant) => instant.elapsed().as_secs() > 1,

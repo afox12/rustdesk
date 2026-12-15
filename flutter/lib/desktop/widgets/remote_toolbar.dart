@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -23,6 +24,7 @@ import '../../models/platform_model.dart';
 import '../../common/shared_state.dart';
 import './popup_menu.dart';
 import './kb_layout_type_chooser.dart';
+import './remote_floating_toolbar.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 import 'package:flutter_hbb/common/widgets/custom_scale_base.dart';
 
@@ -462,26 +464,80 @@ class RemoteToolbar extends StatefulWidget {
 class _RemoteToolbarState extends State<RemoteToolbar> {
   late Debouncer<int> _debouncerHide;
   bool _isCursorOverImage = false;
-  final _fraction = 0.5.obs;
-  final _edge = _ToolbarEdge.top.obs;
+  final _fraction = 0.35.obs;
+  final _edge = _ToolbarEdge.right.obs;
   final _dragging = false.obs;
-  // Live drag preview: where the toolbar would dock if the user dropped now.
-  final _previewEdge = Rxn<_ToolbarEdge>();
-  final _previewFraction = Rxn<double>();
-  // Measured size of the live toolbar, so the preview ghost matches reality
-  // (collapsed handle vs expanded toolbar). Updated after every layout pass.
-  final _toolbarSize = Rxn<Size>();
-  final _toolbarKey = GlobalKey(debugLabel: 'remote_toolbar_root');
-  // When false (default), the toolbar stays on the top edge and the drag
-  // handle just slides it horizontally — preserving long-standing UX while
-  // still fixing the bug where dragging only moved the handle. When true,
-  // the user has opted into multi-edge docking with nearest-edge snap.
-  // Kept in sync after settings-triggered rebuilds.
-  final _multiEdgeEnabled = false.obs;
+  final _menuOpen = false.obs;
+  final _hovering = false.obs;
+  final _dragPos = Offset.zero.obs;
+  MenuController? _activeSubmenuController;
+  final _multiEdgeEnabled = true.obs;
   final _dockingOptionsInitialized = false.obs;
   bool _pendingDockingOptionSync = false;
   int _dockingOptionSyncSerial = 0;
   int _dragEpoch = 0;
+
+  static FloatingDockEdge _toFloatingEdge(_ToolbarEdge e) {
+    switch (e) {
+      case _ToolbarEdge.top:
+        return FloatingDockEdge.top;
+      case _ToolbarEdge.right:
+        return FloatingDockEdge.right;
+      case _ToolbarEdge.bottom:
+        return FloatingDockEdge.bottom;
+      case _ToolbarEdge.left:
+        return FloatingDockEdge.left;
+    }
+  }
+
+  static _ToolbarEdge _fromFloatingEdge(FloatingDockEdge e) {
+    switch (e) {
+      case FloatingDockEdge.top:
+        return _ToolbarEdge.top;
+      case FloatingDockEdge.right:
+        return _ToolbarEdge.right;
+      case FloatingDockEdge.bottom:
+        return _ToolbarEdge.bottom;
+      case FloatingDockEdge.left:
+        return _ToolbarEdge.left;
+    }
+  }
+
+  void _onSubmenuOpen(MenuController controller) {
+    if (_activeSubmenuController != null &&
+        _activeSubmenuController != controller &&
+        _activeSubmenuController!.isOpen) {
+      _activeSubmenuController!.close();
+    }
+    _activeSubmenuController = controller;
+  }
+
+  bool _hasOpenSubmenu() => _activeSubmenuController?.isOpen == true;
+
+  void _closeActiveSubmenu() {
+    if (_activeSubmenuController?.isOpen == true) {
+      _activeSubmenuController!.close();
+    }
+    _activeSubmenuController = null;
+  }
+
+  void _closeMenu() {
+    _closeActiveSubmenu();
+    if (_menuOpen.isTrue) {
+      _menuOpen.value = false;
+      _menuDismissCallback(widget.ffi);
+    }
+  }
+
+  void _toggleMenu() {
+    if (_menuOpen.isTrue) {
+      _closeMenu();
+    } else {
+      _closeActiveSubmenu();
+      _menuOpen.value = true;
+      triggerAutoHide();
+    }
+  }
 
   int get windowId => stateGlobal.windowId;
 
@@ -511,69 +567,26 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
     final dragEpoch = _dragEpoch;
 
-    // Use the canonical helper so the option's documented default semantics
-    // apply (allow-* prefix => default false). Keeping it raw-string would
-    // diverge from how _OptionCheckBox displays the same key.
-    final multiEdgeEnabled =
-        mainGetLocalBoolOptionSync(kOptionAllowMultiEdgeToolbarDock);
     final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
     if (cached == null && pi.isSet.isFalse) {
       return;
     }
-    final hadDockingOptions = cached != null;
-    final wasMultiEdgeEnabled =
-        cached?.multiEdgeEnabled ?? _multiEdgeEnabled.value;
-    if (!force &&
-        hadDockingOptions &&
-        wasMultiEdgeEnabled == multiEdgeEnabled) {
+    if (!force && cached != null) {
       _pendingDockingOptionSync = false;
       return;
     }
 
+    final edgeStr = await bind.sessionGetOption(
+        sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarEdge);
     final savedFraction = await bind.sessionGetOption(
         sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarFraction);
-    // Backward compat: legacy horizontal-only position.
-    final legacyFraction = await bind.sessionGetOption(
-        sessionId: widget.ffi.sessionId, arg: _legacyRemoteMenubarDragX);
     if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
 
-    var nextEdge = _edge.value;
-    var savedFractionForNextEdge = savedFraction;
-    var keepCurrentPosition = false;
-    if (!multiEdgeEnabled) {
-      nextEdge = _ToolbarEdge.top;
-    } else if (force || wasMultiEdgeEnabled || cached == null) {
-      final edgeStr = await bind.sessionGetOption(
-          sessionId: widget.ffi.sessionId, arg: kOptionRemoteMenubarEdge);
-      if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
-      nextEdge = _parseToolbarEdge(edgeStr);
-    } else {
-      // The setting changed from top-only to multi-edge while this toolbar is
-      // already visible. Keep its current position instead of jumping to the
-      // last saved multi-edge dock.
-      nextEdge = cached.edge;
-      savedFractionForNextEdge = cached.fraction.toString();
-      keepCurrentPosition = true;
-    }
-
-    final rawFraction = _toolbarRawFraction(
-      multiEdgeEnabled: multiEdgeEnabled,
-      edge: nextEdge,
-      savedFraction: savedFractionForNextEdge,
-      legacyFraction: legacyFraction,
-    );
-    // Clamp to the saved drag-bound contract so a corrupted or out-of-range
-    // saved value can't bypass it until the user drags again.
-    final dragLeft = double.tryParse(
-            bind.mainGetLocalOption(key: kOptionRemoteMenubarDragLeft)) ??
-        0.0;
-    final dragRight = double.tryParse(
-            bind.mainGetLocalOption(key: kOptionRemoteMenubarDragRight)) ??
-        1.0;
-    final fractionBounds =
-        _fractionBoundsForEdge(nextEdge, dragLeft, dragRight);
-    final nextFraction = (double.tryParse(rawFraction) ?? 0.5)
-        .clamp(fractionBounds.left, fractionBounds.right)
+    final nextEdge =
+        edgeStr.isEmpty ? _ToolbarEdge.right : _parseToolbarEdge(edgeStr);
+    final defaultFraction = edgeStr.isEmpty ? 0.35 : 0.5;
+    final nextFraction = (double.tryParse(savedFraction) ?? defaultFraction)
+        .clamp(kFloatingFractionMin, kFloatingFractionMax)
         .toDouble();
     if (!mounted || syncSerial != _dockingOptionSyncSerial) return;
     if (_dragging.isTrue || dragEpoch != _dragEpoch) {
@@ -582,27 +595,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     }
     _edge.value = nextEdge;
     _fraction.value = nextFraction;
-    _multiEdgeEnabled.value = multiEdgeEnabled;
+    _multiEdgeEnabled.value = true;
     _dockingOptionsInitialized.value = true;
     _cacheToolbarDockingOptions(
       sessionId: widget.ffi.sessionId,
       edge: nextEdge,
       fraction: nextFraction,
-      multiEdgeEnabled: multiEdgeEnabled,
+      multiEdgeEnabled: true,
     );
     _pendingDockingOptionSync = false;
-    if (!multiEdgeEnabled || keepCurrentPosition) {
-      bind.sessionPeerOption(
-        sessionId: widget.ffi.sessionId,
-        name: kOptionRemoteMenubarEdge,
-        value: _toolbarEdgeToString(nextEdge),
-      );
-      bind.sessionPeerOption(
-        sessionId: widget.ffi.sessionId,
-        name: kOptionRemoteMenubarFraction,
-        value: nextFraction.toString(),
-      );
-    }
   }
 
   void _deferDockingOptionsSync() {
@@ -628,19 +629,15 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     super.initState();
 
     final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
-    final multiEdgeEnabled =
-        mainGetLocalBoolOptionSync(kOptionAllowMultiEdgeToolbarDock);
-    final shouldResetToTop =
-        cached != null && cached.multiEdgeEnabled && !multiEdgeEnabled;
-    if (cached != null && !shouldResetToTop) {
+    if (cached != null) {
       _edge.value = cached.edge;
       _fraction.value = cached.fraction;
-      _multiEdgeEnabled.value = multiEdgeEnabled;
+      _multiEdgeEnabled.value = true;
       _dockingOptionsInitialized.value = true;
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _syncDockingOptions(force: cached == null || shouldResetToTop);
+      await _syncDockingOptions(force: cached == null);
       // Initialize toolbar states (collapse, hide) from session options
       widget.state.init(widget.ffi.sessionId);
     });
@@ -670,141 +667,329 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   }
 
   _debouncerHideProc(int v) {
-    if (!pin && collapse.isFalse && _isCursorOverImage && _dragging.isFalse) {
-      collapse.value = true;
+    if (!pin &&
+        _menuOpen.isTrue &&
+        _isCursorOverImage &&
+        _dragging.isFalse &&
+        !_hasOpenSubmenu()) {
+      _closeMenu();
     }
   }
 
   @override
   dispose() {
     ++_dockingOptionSyncSerial;
+    _closeActiveSubmenu();
     widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Obx(() {
-      // Wait for initialization to complete to prevent flickering
-      if (!widget.state.initialized.value ||
-          !_dockingOptionsInitialized.value) {
-        return const SizedBox.shrink();
-      }
-      // If toolbar is hidden, return empty widget
-      if (hide.value) {
-        return const SizedBox.shrink();
-      }
-      final edge = _edge.value;
-      final isHorizontal = _isHorizontalEdge(edge);
-
-      // Measure the live toolbar after every layout so the preview ghost can
-      // match its actual footprint (collapsed handle vs expanded toolbar).
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_dragging.isTrue) return;
-        final ro = _toolbarKey.currentContext?.findRenderObject();
-        if (ro is RenderBox && ro.hasSize) {
-          final s = ro.size;
-          if (_toolbarSize.value != s) _toolbarSize.value = s;
-        }
-      });
-
-      final toolbar = Align(
-        alignment: _alignmentForEdge(edge, _fraction.value),
-        child: KeyedSubtree(
-          key: _toolbarKey,
-          child: collapse.isFalse
-              ? _buildToolbar(context, edge, isHorizontal)
-              : _buildDraggableCollapse(context, edge, isHorizontal),
-        ),
-      );
-
-      // Always return the Stack — even when not dragging — so the toolbar's
-      // position in the Element tree stays stable. Wrapping/unwrapping it
-      // mid-drag was killing the Draggable's gesture state.
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          IgnorePointer(
-            child: Obx(() {
-              final pe = _previewEdge.value;
-              final pf = _previewFraction.value;
-              if (!_dragging.isTrue || pe == null || pf == null) {
-                return const SizedBox.shrink();
-              }
-              return _buildDragPreview(context, pe, pf, _toolbarSize.value);
-            }),
-          ),
-          toolbar,
-        ],
-      );
-    });
+  void _persistDocking(_ToolbarEdge newEdge, double frac) {
+    _edge.value = newEdge;
+    _fraction.value = frac;
+    _cacheToolbarDockingOptions(
+      sessionId: widget.ffi.sessionId,
+      edge: newEdge,
+      fraction: frac,
+      multiEdgeEnabled: true,
+    );
+    bind.sessionPeerOption(
+      sessionId: widget.ffi.sessionId,
+      name: kOptionRemoteMenubarEdge,
+      value: _toolbarEdgeToString(newEdge),
+    );
+    bind.sessionPeerOption(
+      sessionId: widget.ffi.sessionId,
+      name: kOptionRemoteMenubarFraction,
+      value: frac.toString(),
+    );
   }
 
-  Widget _buildDragPreview(BuildContext context, _ToolbarEdge edge,
-      double fraction, Size? measured) {
-    final color = Theme.of(context).colorScheme.primary;
-    // Use the measured live toolbar size so collapsed vs expanded looks
-    // right. The current orientation may differ from the preview orientation
-    // (e.g. dragging a top-docked toolbar toward the left edge), so swap the
-    // long/short axes when previewing a different orientation.
-    final previewSize = _toolbarSizeForEdge(edge, measured);
-    return Align(
-      alignment: _alignmentForEdge(edge, fraction),
-      child: Container(
-        width: previewSize.width,
-        height: previewSize.height,
-        decoration: BoxDecoration(
-          color: color.withOpacity(0.10),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: color.withOpacity(0.55), width: 1.5),
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewport = constraints.biggest;
+        return Obx(() {
+          if (!widget.state.initialized.value ||
+              !_dockingOptionsInitialized.value) {
+            return const SizedBox.shrink();
+          }
+          if (hide.value) {
+            return const SizedBox.shrink();
+          }
+          if (viewport.width <= 0 || viewport.height <= 0) {
+            return const SizedBox.shrink();
+          }
+
+          final edge = _edge.value;
+          final floatingEdge = _toFloatingEdge(edge);
+          final isDragging = _dragging.isTrue;
+          final isMenuOpen = _menuOpen.isTrue;
+          final revealed = isMenuOpen || _hovering.isTrue || isDragging;
+          final revealedPos = floatingButtonOffset(
+            floatingEdge,
+            _fraction.value,
+            viewport,
+            kFloatingButtonSize,
+            revealed: true,
+          );
+          final buttonPos = isDragging
+              ? _dragPos.value
+              : floatingButtonOffset(
+                  floatingEdge,
+                  _fraction.value,
+                  viewport,
+                  kFloatingButtonSize,
+                  revealed: revealed,
+                );
+
+          return Stack(
+            fit: StackFit.expand,
+            clipBehavior: Clip.hardEdge,
+            children: [
+              if (isMenuOpen)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _closeMenu,
+                    onSecondaryTap: _closeMenu,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              if (isMenuOpen)
+                _buildFloatingPopupMenu(
+                  context,
+                  viewport,
+                  revealedPos,
+                  floatingEdge,
+                ),
+              AnimatedPositioned(
+                duration: isDragging
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                left: buttonPos.dx,
+                top: buttonPos.dy,
+                width: kFloatingButtonSize,
+                height: kFloatingButtonSize,
+                child: _buildFloatingButton(
+                  context,
+                  viewport,
+                  floatingEdge,
+                  isMenuOpen: isMenuOpen,
+                  isDragging: isDragging,
+                  revealed: revealed,
+                ),
+              ),
+            ],
+          );
+        });
+      },
+    );
+  }
+
+  Widget _buildFloatingButton(
+    BuildContext context,
+    Size viewport,
+    FloatingDockEdge floatingEdge, {
+    required bool isMenuOpen,
+    required bool isDragging,
+    required bool revealed,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bgColor = isMenuOpen
+        ? _ToolbarTheme.blueColor
+        : (isDark ? const Color(0xE6262626) : const Color(0xF0FFFFFF));
+    final iconColor =
+        isMenuOpen ? Colors.white : Theme.of(context).colorScheme.primary;
+    final borderColor =
+        isMenuOpen ? _ToolbarTheme.blueColor : _ToolbarTheme.borderColor(context);
+
+    void finishDrag() {
+      if (!_dragging.isTrue) return;
+      final snap = snapFloatingButtonToNearestEdge(
+        _dragPos.value,
+        viewport,
+        kFloatingButtonSize,
+      );
+      _dragging.value = false;
+      _markToolbarDragEpoch();
+      _persistDocking(_fromFloatingEdge(snap.edge), snap.fraction);
+      _syncDockingOptionsAfterDragIfNeeded();
+    }
+
+    Widget button = Listener(
+      onPointerHover: (e) => widget.ffi.inputModel.lastMousePos = e.position,
+      child: MouseRegion(
+        cursor: isDragging
+            ? SystemMouseCursors.grabbing
+            : SystemMouseCursors.click,
+        onEnter: (_) => _hovering.value = true,
+        onExit: (_) => _hovering.value = false,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggleMenu,
+          onPanStart: (_) {
+            _closeMenu();
+            _dragPos.value = floatingButtonOffset(
+              floatingEdge,
+              _fraction.value,
+              viewport,
+              kFloatingButtonSize,
+              revealed: true,
+            );
+            _dragging.value = true;
+            _markToolbarDragEpoch();
+          },
+          onPanUpdate: (details) {
+            final maxX = math.max(0.0, viewport.width - kFloatingButtonSize);
+            final maxY = math.max(0.0, viewport.height - kFloatingButtonSize);
+            final cur = _dragPos.value;
+            _dragPos.value = Offset(
+              (cur.dx + details.delta.dx).clamp(0.0, maxX).toDouble(),
+              (cur.dy + details.delta.dy).clamp(0.0, maxY).toDouble(),
+            );
+          },
+          onPanEnd: (_) => finishDrag(),
+          onPanCancel: finishDrag,
+          child: Material(
+            elevation: revealed ? 6 : 3,
+            shadowColor: MyTheme.color(context).shadow,
+            shape: CircleBorder(
+              side: BorderSide(color: borderColor, width: 1.2),
+            ),
+            color: bgColor,
+            child: Center(
+              child: Icon(
+                isMenuOpen ? Icons.close : Icons.tune,
+                size: 20,
+                color: iconColor,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (!isMenuOpen && !isDragging) {
+      button = Tooltip(
+        message: translate('Show Toolbar'),
+        child: button,
+      );
+    }
+    return button;
+  }
+
+  Widget _buildFloatingPopupMenu(
+    BuildContext context,
+    Size viewport,
+    Offset revealedButtonPos,
+    FloatingDockEdge floatingEdge,
+  ) {
+    final placement = computeFloatingMenuPlacement(
+      viewport: viewport,
+      buttonPos: revealedButtonPos,
+      edge: floatingEdge,
+    );
+    final menuBorderRadius = const BorderRadius.all(Radius.circular(10.0));
+    final bgColor = Theme.of(context)
+            .menuBarTheme
+            .style
+            ?.backgroundColor
+            ?.resolve(MaterialState.values.toSet()) ??
+        Theme.of(context).colorScheme.surface;
+    final items = _buildFloatingMenuItems(
+      context,
+      _fromFloatingEdge(floatingEdge),
+    );
+
+    return Positioned(
+      left: placement.left,
+      top: placement.top,
+      bottom: placement.bottom,
+      child: FloatingMenuScope(
+        closeMenu: _closeMenu,
+        openSubmenuLeft: placement.openSubmenuLeft,
+        onSubmenuOpen: _onSubmenuOpen,
+        hasOpenSubmenu: _hasOpenSubmenu,
+        child: Listener(
+          onPointerHover: (e) => widget.ffi.inputModel.lastMousePos = e.position,
+          child: Material(
+            elevation: 8,
+            shadowColor: MyTheme.color(context).shadow,
+            borderRadius: menuBorderRadius,
+            color: bgColor,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: kFloatingMenuWidth,
+                maxWidth: kFloatingMenuWidth,
+                maxHeight: placement.maxHeight,
+              ),
+              child: Theme(
+                data: themeData(),
+                child: _ToolbarTheme.borderWrapper(
+                  context,
+                  SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 6,
+                      horizontal: 6,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: items,
+                    ),
+                  ),
+                  menuBorderRadius,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildDraggableCollapse(
-      BuildContext context, _ToolbarEdge edge, bool isHorizontal) {
-    return Obx(() {
-      if (collapse.isFalse && _dragging.isFalse) {
-        triggerAutoHide();
-      }
-      final borderRadius = _collapseHandleBorderRadius(edge);
-      return Offstage(
-        offstage: _dragging.isTrue,
-        child: Material(
-          elevation: _ToolbarTheme.elevation,
-          shadowColor: MyTheme.color(context).shadow,
-          borderRadius: borderRadius,
-          child: _DraggableShowHide(
-            id: widget.id,
-            ffi: widget.ffi,
-            sessionId: widget.ffi.sessionId,
-            dragging: _dragging,
-            fraction: _fraction,
-            edge: _edge,
-            previewEdge: _previewEdge,
-            previewFraction: _previewFraction,
-            toolbarSize: _toolbarSize,
-            markDragEpoch: _markToolbarDragEpoch,
-            syncDockingOptionsAfterDragIfNeeded:
-                _syncDockingOptionsAfterDragIfNeeded,
-            isHorizontal: isHorizontal,
-            multiEdgeEnabled: _multiEdgeEnabled.value,
-            toolbarState: widget.state,
-            setFullscreen: _setFullscreen,
-            setMinimize: _minimize,
-            borderRadius: borderRadius,
-          ),
+  List<Widget> _buildFloatingMenuItems(
+    BuildContext context,
+    _ToolbarEdge edge,
+  ) {
+    final List<Widget> items = [];
+    items.add(Obx(() {
+      final isFullscreen = stateGlobal.fullscreen.isTrue;
+      return _IconMenuButton(
+        tooltip: isFullscreen ? 'Exit Fullscreen' : 'Fullscreen',
+        onPressed: () => _setFullscreen(!isFullscreen),
+        color: _ToolbarTheme.blueColor,
+        hoverColor: _ToolbarTheme.hoverBlueColor,
+        icon: Icon(
+          isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+          color: Colors.white,
+          size: 16,
         ),
       );
-    });
-  }
-
-  Widget _buildToolbar(
-      BuildContext context, _ToolbarEdge edge, bool isHorizontal) {
-    final List<Widget> toolbarItems = [];
-    toolbarItems.add(_PinMenu(state: widget.state));
-    toolbarItems.add(Obx(() {
+    }));
+    if (!isMacOS && !isWebDesktop) {
+      items.add(Obx(() {
+        if (stateGlobal.fullscreen.isFalse) {
+          return const Offstage();
+        }
+        return _IconMenuButton(
+          tooltip: 'Minimize',
+          onPressed: _minimize,
+          color: _ToolbarTheme.inactiveColor,
+          hoverColor: _ToolbarTheme.hoverInactiveColor,
+          icon: const Icon(
+            Icons.remove,
+            color: Colors.white,
+            size: 16,
+          ),
+        );
+      }));
+    }
+    items.add(_PinMenu(state: widget.state));
+    items.add(Obx(() {
       final privacyModeState = PrivacyModeState.find(widget.id);
       if ((privacyModeState.isEmpty ||
               allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value)) &&
@@ -816,96 +1001,48 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
       }
     }));
     if (!isWebDesktop) {
-      toolbarItems.add(_MobileActionMenu(ffi: widget.ffi));
+      items.add(_MobileActionMenu(ffi: widget.ffi));
     }
-
-    toolbarItems.add(Obx(() {
+    items.add(Obx(() {
       final privacyModeState = PrivacyModeState.find(widget.id);
       if ((privacyModeState.isEmpty ||
               allowDisplaySwitchInPrivacyMode(pi, privacyModeState.value)) &&
           pi.displaysCount.value > 1) {
         return _MonitorMenu(
-            id: widget.id,
-            ffi: widget.ffi,
-            edge: edge,
-            setRemoteState: widget.setRemoteState);
+          id: widget.id,
+          ffi: widget.ffi,
+          edge: edge,
+          setRemoteState: widget.setRemoteState,
+        );
       } else {
-        return Offstage();
+        return const Offstage();
       }
     }));
-
-    toolbarItems
-        .add(_ControlMenu(id: widget.id, ffi: widget.ffi, state: widget.state));
+    items.add(_ControlMenu(id: widget.id, ffi: widget.ffi, state: widget.state));
     if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) !=
         'Y') {
-      toolbarItems.add(_DisplayMenu(
+      items.add(_DisplayMenu(
         id: widget.id,
         ffi: widget.ffi,
         state: widget.state,
         setFullscreen: _setFullscreen,
       ));
     }
-    // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn &&
         bind.mainGetBuildinOption(key: kOptionHideToolbarKeyboardSettings) !=
             'Y') {
-      toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
+      items.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
     }
-    toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
+    items.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
     if (!isWeb) {
-      toolbarItems.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
+      items.add(_VoiceCallMenu(id: widget.id, ffi: widget.ffi));
     }
-    if (!isWeb) toolbarItems.add(_RecordMenu());
-    toolbarItems.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
-    final toolbarBorderRadius = BorderRadius.all(Radius.circular(4.0));
-    // innerAxis: how the toolbar icons themselves flow.
-    // outerAxis: how the toolbar block and the handle stack against each other
-    // (perpendicular to the dock edge, so the handle hangs off the interior face).
-    final innerAxis = isHorizontal ? Axis.horizontal : Axis.vertical;
-    final outerAxis = isHorizontal ? Axis.vertical : Axis.horizontal;
-    final spacer = isHorizontal
-        ? SizedBox(width: _ToolbarTheme.buttonHMargin * 2)
-        : SizedBox(height: _ToolbarTheme.buttonHMargin * 2);
-    final toolbarMaterial = Material(
-      elevation: _ToolbarTheme.elevation,
-      shadowColor: MyTheme.color(context).shadow,
-      borderRadius: toolbarBorderRadius,
-      color: Theme.of(context)
-          .menuBarTheme
-          .style
-          ?.backgroundColor
-          ?.resolve(MaterialState.values.toSet()),
-      child: SingleChildScrollView(
-        scrollDirection: innerAxis,
-        child: Theme(
-          data: themeData(),
-          child: _ToolbarTheme.borderWrapper(
-              context,
-              Flex(
-                direction: innerAxis,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  spacer,
-                  ...toolbarItems,
-                  spacer,
-                ],
-              ),
-              toolbarBorderRadius),
-        ),
-      ),
-    );
-    final handle = _buildDraggableCollapse(context, edge, isHorizontal);
-    // The handle hangs off the interior face of the toolbar (away from the
-    // docked edge), centered along that face by the Flex's default cross-axis
-    // alignment, so the icons themselves sit flush against the docked edge.
-    final children = (edge == _ToolbarEdge.top || edge == _ToolbarEdge.left)
-        ? [toolbarMaterial, handle]
-        : [handle, toolbarMaterial];
-    return Flex(
-      direction: outerAxis,
-      mainAxisSize: MainAxisSize.min,
-      children: children,
-    );
+    if (!isWeb) {
+      items.add(_RecordMenu());
+    }
+    items.add(const Divider(height: 8));
+    items.add(_CloseMenu(id: widget.id, ffi: widget.ffi));
+    return items;
   }
 
   ThemeData themeData() {
@@ -948,6 +1085,7 @@ class _PinMenu extends StatelessWidget {
         assetName: state.pin ? "assets/pinned.svg" : "assets/unpinned.svg",
         tooltip: state.pin ? 'Unpin Toolbar' : 'Pin Toolbar',
         onPressed: state.switchPin,
+        closeOnTap: false,
         color:
             state.pin ? _ToolbarTheme.blueColor : _ToolbarTheme.inactiveColor,
         hoverColor: state.pin
@@ -1083,6 +1221,9 @@ class _MonitorMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (FloatingMenuScope.maybeOf(context) != null) {
+      return Obx(() => buildMonitorMenu(context));
+    }
     final child = showMonitorsToolbar
         ? buildMultiMonitorMenu(context)
         : Obx(() => buildMonitorMenu(context));
@@ -3039,6 +3180,7 @@ class _IconMenuButton extends StatefulWidget {
   final double? vMargin;
   final bool topLevel;
   final double? width;
+  final bool closeOnTap;
   const _IconMenuButton({
     Key? key,
     this.assetName,
@@ -3051,6 +3193,7 @@ class _IconMenuButton extends StatefulWidget {
     this.vMargin,
     this.topLevel = true,
     this.width,
+    this.closeOnTap = true,
   }) : super(key: key);
 
   @override
@@ -3070,6 +3213,60 @@ class _IconMenuButtonState extends State<_IconMenuButton> {
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
+    final floatingScope = FloatingMenuScope.maybeOf(context);
+    if (floatingScope != null) {
+      return MouseRegion(
+        cursor: widget.onPressed != null
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => hover = true),
+        onExit: (_) => setState(() => hover = false),
+        child: Material(
+          color: hover
+              ? Theme.of(context).hoverColor
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(6),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: widget.onPressed == null
+                ? null
+                : () {
+                    widget.onPressed?.call();
+                    if (widget.closeOnTap) {
+                      floatingScope.closeMenu();
+                    }
+                  },
+            child: Container(
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: [
+                  Container(
+                    width: 24,
+                    height: 24,
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(5),
+                      color: hover ? widget.hoverColor : widget.color,
+                    ),
+                    child: FittedBox(fit: BoxFit.contain, child: icon),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      translate(widget.tooltip),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     var button = SizedBox(
       width: widget.width ?? _ToolbarTheme.buttonSize,
       height: _ToolbarTheme.buttonSize,
@@ -3139,6 +3336,7 @@ class _IconSubmenuButton extends StatefulWidget {
 
 class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
   bool hover = false;
+  final MenuController _floatingMenuController = MenuController();
 
   @override // discard @protected
   void setState(VoidCallback fn) {
@@ -3155,6 +3353,78 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
           width: _ToolbarTheme.buttonSize,
           height: _ToolbarTheme.buttonSize,
         );
+    final floatingScope = FloatingMenuScope.maybeOf(context);
+    if (floatingScope != null) {
+      final alignmentOffset = floatingScope.openSubmenuLeft
+          ? const Offset(-kFloatingMenuWidth - 8, -34)
+          : const Offset(kFloatingMenuWidth - 12, -34);
+      return MenuAnchor(
+        controller: _floatingMenuController,
+        alignmentOffset: alignmentOffset,
+        style: widget.menuStyle ?? _ToolbarTheme.defaultMenuStyle(context),
+        onOpen: () => floatingScope.onSubmenuOpen(_floatingMenuController),
+        menuChildren: widget
+            .menuChildrenGetter(this)
+            .map((e) => _buildPointerTrackWidget(e, widget.ffi))
+            .toList(),
+        builder: (context, controller, child) {
+          final active = hover || controller.isOpen;
+          return MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => hover = true),
+            onExit: (_) => setState(() => hover = false),
+            child: Material(
+              color:
+                  active ? Theme.of(context).hoverColor : Colors.transparent,
+              borderRadius: BorderRadius.circular(6),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () {
+                  if (controller.isOpen) {
+                    controller.close();
+                  } else {
+                    controller.open();
+                  }
+                },
+                child: Container(
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 24,
+                        height: 24,
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(5),
+                          color: active ? widget.hoverColor : widget.color,
+                        ),
+                        child: FittedBox(fit: BoxFit.contain, child: icon),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          translate(widget.tooltip),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                      ),
+                      Icon(
+                        floatingScope.openSubmenuLeft
+                            ? Icons.chevron_left
+                            : Icons.chevron_right,
+                        size: 16,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    }
     final button = SizedBox(
         width: widget.width ?? _ToolbarTheme.buttonSize,
         height: _ToolbarTheme.buttonSize,
@@ -3234,6 +3504,7 @@ class MenuButton extends StatelessWidget {
                   _menuDismissCallback(ffi!);
                 }
                 onPressed?.call();
+                FloatingMenuScope.maybeOf(context)?.closeMenu();
               }
             : null,
         trailingIcon: trailingIcon,

@@ -13,6 +13,62 @@ use hbb_common::{bail, log, ResultType};
 
 generate_call_macro!(call_yuv, false);
 
+#[derive(Clone, Copy)]
+pub(crate) struct SendPtr<T>(pub *const T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SendMutPtr<T>(pub *mut T);
+unsafe impl<T> Send for SendMutPtr<T> {}
+unsafe impl<T> Sync for SendMutPtr<T> {}
+
+pub(crate) fn stripe_count(width: usize, height: usize) -> usize {
+    if width.saturating_mul(height) < 1920 * 1080 || height < 128 {
+        return 1;
+    }
+    let cpus = num_cpus::get();
+    if cpus <= 1 {
+        return 1;
+    }
+    let max_by_height = height / 64;
+    cpus.min(4).min(max_by_height).max(1)
+}
+
+pub(crate) fn parallel_stripes<F>(width: usize, height: usize, f: F) -> std::os::raw::c_int
+where
+    F: Fn(usize, usize) -> std::os::raw::c_int + Sync,
+{
+    let n = stripe_count(width, height);
+    if n <= 1 {
+        return f(0, height);
+    }
+    // Keep stripe heights even so 4:2:0 chroma rows stay aligned across stripes.
+    let stripe_h = (height / n) & !1;
+    if stripe_h == 0 {
+        return f(0, height);
+    }
+    let f_ref = &f;
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            let y0 = i * stripe_h;
+            handles.push(s.spawn(move || f_ref(y0, stripe_h)));
+        }
+        let last_y0 = (n - 1) * stripe_h;
+        let last_h = height - last_y0;
+        let mut ret = f_ref(last_y0, last_h);
+        for h in handles {
+            match h.join() {
+                Ok(r) if r != 0 => ret = r,
+                Ok(_) => {}
+                Err(_) => ret = -1,
+            }
+        }
+        ret
+    })
+}
+
 #[cfg(not(target_os = "ios"))]
 pub fn convert_to_yuv(
     captured: &PixelBuffer,
@@ -75,18 +131,26 @@ pub fn convert_to_yuv(
                 crate::Pixfmt::RGB565LE => RGB565ToI420,
                 _ => bail!(unsupported),
             };
-            call_yuv!(f(
-                src.as_ptr(),
-                src_stride[0] as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_u,
-                dst_stride_uv as _,
-                dst_v,
-                dst_stride_uv as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let src_p = SendPtr(src.as_ptr());
+            let dst_yp = SendMutPtr(dst_y);
+            let dst_up = SendMutPtr(dst_u);
+            let dst_vp = SendMutPtr(dst_v);
+            let s_stride = src_stride[0];
+            call_yuv!(parallel_stripes(src_width, src_height, |y0, sh| unsafe {
+                let uv_y = y0 >> 1;
+                f(
+                    src_p.0.add(y0 * s_stride),
+                    s_stride as _,
+                    dst_yp.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_up.0.add(uv_y * dst_stride_uv),
+                    dst_stride_uv as _,
+                    dst_vp.0.add(uv_y * dst_stride_uv),
+                    dst_stride_uv as _,
+                    src_width as _,
+                    sh as _,
+                )
+            }));
         }
         (crate::Pixfmt::BGRA, crate::Pixfmt::NV12)
         | (crate::Pixfmt::RGBA, crate::Pixfmt::NV12)
@@ -123,16 +187,22 @@ pub fn convert_to_yuv(
                 crate::Pixfmt::RGB565LE => ARGBToNV12,
                 _ => bail!(unsupported),
             };
-            call_yuv!(f(
-                input,
-                input_stride as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_uv,
-                dst_stride_uv as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let in_p = SendPtr(input);
+            let dst_yp = SendMutPtr(dst_y);
+            let dst_uvp = SendMutPtr(dst_uv);
+            call_yuv!(parallel_stripes(src_width, src_height, |y0, sh| unsafe {
+                let uv_y = y0 >> 1;
+                f(
+                    in_p.0.add(y0 * input_stride),
+                    input_stride as _,
+                    dst_yp.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_uvp.0.add(uv_y * dst_stride_uv),
+                    dst_stride_uv as _,
+                    src_width as _,
+                    sh as _,
+                )
+            }));
         }
         (crate::Pixfmt::BGRA, crate::Pixfmt::I444)
         | (crate::Pixfmt::RGBA, crate::Pixfmt::I444)
@@ -152,14 +222,19 @@ pub fn convert_to_yuv(
                 crate::Pixfmt::BGRA => (src.as_ptr(), src_stride[0]),
                 crate::Pixfmt::RGBA => {
                     mid_data.resize(src.len(), 0);
-                    call_yuv!(ABGRToARGB(
-                        src.as_ptr(),
-                        src_stride[0] as _,
-                        mid_data.as_mut_ptr(),
-                        src_stride[0] as _,
-                        src_width as _,
-                        src_height as _,
-                    ));
+                    let src_p = SendPtr(src.as_ptr());
+                    let mid_p = SendMutPtr(mid_data.as_mut_ptr());
+                    let s_stride = src_stride[0];
+                    call_yuv!(parallel_stripes(src_width, src_height, |y0, sh| unsafe {
+                        ABGRToARGB(
+                            src_p.0.add(y0 * s_stride),
+                            s_stride as _,
+                            mid_p.0.add(y0 * s_stride),
+                            s_stride as _,
+                            src_width as _,
+                            sh as _,
+                        )
+                    }));
                     (mid_data.as_ptr(), src_stride[0])
                 }
                 crate::Pixfmt::RGB565LE => {
@@ -178,18 +253,24 @@ pub fn convert_to_yuv(
                 _ => bail!(unsupported),
             };
 
-            call_yuv!(ARGBToI444(
-                input,
-                input_stride as _,
-                dst_y,
-                dst_stride_y as _,
-                dst_u,
-                dst_stride_u as _,
-                dst_v,
-                dst_stride_v as _,
-                src_width as _,
-                src_height as _,
-            ));
+            let in_p = SendPtr(input);
+            let dst_yp = SendMutPtr(dst_y);
+            let dst_up = SendMutPtr(dst_u);
+            let dst_vp = SendMutPtr(dst_v);
+            call_yuv!(parallel_stripes(src_width, src_height, |y0, sh| unsafe {
+                ARGBToI444(
+                    in_p.0.add(y0 * input_stride),
+                    input_stride as _,
+                    dst_yp.0.add(y0 * dst_stride_y),
+                    dst_stride_y as _,
+                    dst_up.0.add(y0 * dst_stride_u),
+                    dst_stride_u as _,
+                    dst_vp.0.add(y0 * dst_stride_v),
+                    dst_stride_v as _,
+                    src_width as _,
+                    sh as _,
+                )
+            }));
         }
         _ => {
             bail!(unsupported);
@@ -233,4 +314,40 @@ pub fn convert(captured: &PixelBuffer, pixfmt: crate::Pixfmt, dst: &mut Vec<u8>)
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn test_stripe_count_thresholds() {
+        assert_eq!(stripe_count(1280, 720), 1);
+        assert_eq!(stripe_count(1920, 100), 1);
+        assert!(stripe_count(3840, 2160) >= 1);
+        assert!(stripe_count(3840, 2160) <= 4);
+    }
+
+    #[test]
+    fn test_parallel_stripes_covers_all_rows_even_aligned() {
+        for &(w, h) in &[(3840usize, 2160usize), (2560, 1441), (1920, 1080)] {
+            let ranges = Mutex::new(Vec::new());
+            let rc = parallel_stripes(w, h, |y0, sh| {
+                ranges.lock().unwrap().push((y0, sh));
+                0
+            });
+            assert_eq!(rc, 0);
+            let mut ranges = ranges.into_inner().unwrap();
+            ranges.sort_by_key(|r| r.0);
+            let mut next = 0;
+            for (y0, sh) in ranges {
+                assert_eq!(y0, next);
+                assert_eq!(y0 % 2, 0);
+                assert!(sh > 0);
+                next += sh;
+            }
+            assert_eq!(next, h);
+        }
+    }
 }

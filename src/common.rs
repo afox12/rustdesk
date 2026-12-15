@@ -745,9 +745,12 @@ pub fn test_nat_type() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn test_nat_type_() -> ResultType<bool> {
+    let server1 = get_active_rendezvous_server();
+    if server1.is_empty() {
+        return Ok(false);
+    }
     log::info!("Testing nat ...");
     let start = std::time::Instant::now();
-    let server1 = Config::get_rendezvous_server();
     let server2 = crate::increase_port(&server1, -1);
     let mut msg_out = RendezvousMessage::new();
     let serial = Config::get_serial();
@@ -810,9 +813,10 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
     }
     let mut b: Vec<String> = b
         .drain(..)
+        .filter(|x| !x.is_empty())
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
         .collect();
-    let c = if b.contains(&a) {
+    let c = if !a.is_empty() && b.contains(&a) {
         b = b.drain(..).filter(|x| x != &a).collect();
         true
     } else {
@@ -826,8 +830,8 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn get_rendezvous_server_(_ms_timeout: u64) -> (String, Vec<String>) {
     (
-        Config::get_rendezvous_server(),
-        Config::get_rendezvous_servers(),
+        get_active_rendezvous_server(),
+        get_active_rendezvous_servers(),
     )
 }
 
@@ -852,7 +856,7 @@ pub async fn get_nat_type(ms_timeout: u64) -> i32 {
 // used for client to test which server is faster in case stop-servic=Y
 #[tokio::main(flavor = "current_thread")]
 async fn test_rendezvous_server_() {
-    let servers = Config::get_rendezvous_servers();
+    let servers = get_active_rendezvous_servers();
     if servers.len() <= 1 {
         return;
     }
@@ -1317,6 +1321,9 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
+    if !is_builtin_server_allowed() {
+        return "".to_owned();
+    }
     "https://admin.rustdesk.com".to_owned()
 }
 
@@ -1462,7 +1469,11 @@ fn tcp_proxy_log_target(url: &str) -> String {
 
 #[inline]
 fn get_tcp_proxy_addr() -> String {
-    check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
+    let server = get_active_rendezvous_server();
+    if server.is_empty() {
+        return String::new();
+    }
+    check_port(server, RENDEZVOUS_PORT)
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
@@ -2469,6 +2480,36 @@ pub fn using_public_server() -> bool {
     crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
 }
 
+#[inline]
+pub fn is_builtin_server_allowed() -> bool {
+    config::option2bool(
+        keys::OPTION_ALLOW_BUILTIN_SERVER,
+        &Config::get_option(keys::OPTION_ALLOW_BUILTIN_SERVER),
+    )
+}
+
+#[inline]
+pub fn is_relay_server_allowed() -> bool {
+    config::option2bool(
+        keys::OPTION_ALLOW_RELAY_SERVER,
+        &Config::get_option(keys::OPTION_ALLOW_RELAY_SERVER),
+    )
+}
+
+pub fn get_active_rendezvous_servers() -> Vec<String> {
+    if using_public_server() && !is_builtin_server_allowed() {
+        return Vec::new();
+    }
+    Config::get_rendezvous_servers()
+}
+
+pub fn get_active_rendezvous_server() -> String {
+    if using_public_server() && !is_builtin_server_allowed() {
+        return String::new();
+    }
+    Config::get_rendezvous_server()
+}
+
 pub struct ThrottledInterval {
     interval: Interval,
     next_tick: Instant,
@@ -3110,6 +3151,17 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn builtin_and_relay_server_options_default_to_disabled() {
+        assert!(!option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, ""));
+        assert!(!option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "N"));
+        assert!(option2bool(keys::OPTION_ALLOW_BUILTIN_SERVER, "Y"));
+
+        assert!(!option2bool(keys::OPTION_ALLOW_RELAY_SERVER, ""));
+        assert!(!option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "N"));
+        assert!(option2bool(keys::OPTION_ALLOW_RELAY_SERVER, "Y"));
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {

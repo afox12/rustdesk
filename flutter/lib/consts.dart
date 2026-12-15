@@ -204,6 +204,8 @@ const String kOptionShowTerminalCtrlKeys = "show-terminal-extra-ctrl-keys";
 const String kOptionAllowWebSocket = "allow-websocket";
 const String kOptionAllowInsecureTLSFallback = "allow-insecure-tls-fallback";
 const String kOptionDisableUdp = "disable-udp";
+const String kOptionAllowBuiltinServer = "allow-builtin-server";
+const String kOptionAllowRelayServer = "allow-relay-server";
 const String kOptionEnableFlutterHttpOnRust = "enable-flutter-http-on-rust";
 
 // builtin options

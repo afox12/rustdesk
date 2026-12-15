@@ -476,6 +476,9 @@ impl Client {
             crate::get_rendezvous_server(1_000).await
         } else {
             if other_server == PUBLIC_SERVER {
+                if !crate::is_builtin_server_allowed() {
+                    bail!("Built-in public server is disabled. Enable it in Network settings or configure a custom server.");
+                }
                 (
                     check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
                     RENDEZVOUS_SERVERS[1..]
@@ -488,6 +491,9 @@ impl Client {
                 (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
             }
         };
+        if rendezvous_server.is_empty() {
+            bail!("No ID/Relay server configured. Configure a custom server or enable the built-in public server in Network settings.");
+        }
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
@@ -1126,26 +1132,30 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            my_addr.is_ipv4(),
-                        );
-                        connect_futures.push(
-                            async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
-                                    false,
-                                ))
-                            }
-                            .boxed(),
-                        );
+                        if crate::is_relay_server_allowed() {
+                            let fut = Self::create_relay(
+                                &peer,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key,
+                                conn_type,
+                                my_addr.is_ipv4(),
+                            );
+                            connect_futures.push(
+                                async move {
+                                    let conn = fut.await?;
+                                    Ok((
+                                        conn,
+                                        None,
+                                        if use_ws() { "WebSocket" } else { "Relay" },
+                                        false,
+                                    ))
+                                }
+                                .boxed(),
+                            );
+                        } else if connect_futures.is_empty() && webrtc_for_connect.is_none() {
+                            bail!("Relay server is disabled. Enable it in Network settings to allow relayed connections.");
+                        }
                         // Keep the adopted offerer in a guard that stays armed across the race AND
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
@@ -1206,7 +1216,11 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
+                            Err(e)
+                                if typ == "WebRTC"
+                                    && crate::is_relay_server_allowed()
+                                    && !relay_server_rr.is_empty() =>
+                            {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1550,7 +1564,7 @@ impl Client {
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
-            if !relay_server.is_empty() {
+            if !relay_server.is_empty() && crate::is_relay_server_allowed() {
                 let switch_code = interface.get_switch_code();
                 conn = Self::request_relay(
                     peer_id,
@@ -1570,6 +1584,8 @@ impl Client {
                 }
                 typ = "Relay";
                 direct = false;
+            } else if !crate::is_relay_server_allowed() {
+                bail!("Failed to make direct connection (relay server is disabled in Network settings)");
             } else {
                 bail!("Failed to make direct connection to remote desktop");
             }
@@ -1583,7 +1599,11 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e)
+                if typ == "WebRTC"
+                    && !relay_server.is_empty()
+                    && crate::is_relay_server_allowed() =>
+            {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1797,6 +1817,9 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
     ) -> ResultType<Stream> {
+        if !crate::is_relay_server_allowed() {
+            bail!("Relay server is disabled in Network settings");
+        }
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -1860,6 +1883,9 @@ impl Client {
         conn_type: ConnType,
         ipv4: bool,
     ) -> ResultType<Stream> {
+        if !crate::is_relay_server_allowed() {
+            bail!("Relay server is disabled in Network settings");
+        }
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);

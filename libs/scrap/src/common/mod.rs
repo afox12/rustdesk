@@ -449,81 +449,98 @@ pub trait GoogleImage {
         rgb.raw.resize(rgb.h * bytes_per_row, 0);
         let stride = self.stride();
         let planes = self.planes();
-        unsafe {
-            match (self.chroma(), rgb.fmt()) {
-                (Chroma::I420, ImageFormat::Raw) => {
+        let width = self.width();
+        let height = self.height();
+        let p0 = convert::SendPtr(planes[0]);
+        let p1 = convert::SendPtr(planes[1]);
+        let p2 = convert::SendPtr(planes[2]);
+        let dst = convert::SendMutPtr(rgb.raw.as_mut_ptr());
+        match (self.chroma(), rgb.fmt()) {
+            (Chroma::I420, ImageFormat::Raw) => {
+                convert::parallel_stripes(width, height, |y0, sh| unsafe {
+                    let uv_y = (y0 >> 1) as isize;
                     super::I420ToRAW(
-                        planes[0],
+                        p0.0.offset(y0 as isize * stride[0] as isize),
                         stride[0],
-                        planes[1],
+                        p1.0.offset(uv_y * stride[1] as isize),
                         stride[1],
-                        planes[2],
+                        p2.0.offset(uv_y * stride[2] as isize),
                         stride[2],
-                        rgb.raw.as_mut_ptr(),
+                        dst.0.add(y0 * bytes_per_row),
                         bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I420, ImageFormat::ARGB) => {
-                    super::I420ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I420, ImageFormat::ABGR) => {
-                    super::I420ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ARGB) => {
-                    super::I444ToARGB(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                (Chroma::I444, ImageFormat::ABGR) => {
-                    super::I444ToABGR(
-                        planes[0],
-                        stride[0],
-                        planes[1],
-                        stride[1],
-                        planes[2],
-                        stride[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        self.width() as _,
-                        self.height() as _,
-                    );
-                }
-                // (Chroma::I444, ImageFormat::Raw), new version libyuv have I444ToRAW
-                _ => log::error!("unsupported pixfmt: {:?}", self.chroma()),
+                        width as _,
+                        sh as _,
+                    )
+                });
             }
+            (Chroma::I420, ImageFormat::ARGB) => {
+                convert::parallel_stripes(width, height, |y0, sh| unsafe {
+                    let uv_y = (y0 >> 1) as isize;
+                    super::I420ToARGB(
+                        p0.0.offset(y0 as isize * stride[0] as isize),
+                        stride[0],
+                        p1.0.offset(uv_y * stride[1] as isize),
+                        stride[1],
+                        p2.0.offset(uv_y * stride[2] as isize),
+                        stride[2],
+                        dst.0.add(y0 * bytes_per_row),
+                        bytes_per_row as _,
+                        width as _,
+                        sh as _,
+                    )
+                });
+            }
+            (Chroma::I420, ImageFormat::ABGR) => {
+                convert::parallel_stripes(width, height, |y0, sh| unsafe {
+                    let uv_y = (y0 >> 1) as isize;
+                    super::I420ToABGR(
+                        p0.0.offset(y0 as isize * stride[0] as isize),
+                        stride[0],
+                        p1.0.offset(uv_y * stride[1] as isize),
+                        stride[1],
+                        p2.0.offset(uv_y * stride[2] as isize),
+                        stride[2],
+                        dst.0.add(y0 * bytes_per_row),
+                        bytes_per_row as _,
+                        width as _,
+                        sh as _,
+                    )
+                });
+            }
+            (Chroma::I444, ImageFormat::ARGB) => {
+                convert::parallel_stripes(width, height, |y0, sh| unsafe {
+                    super::I444ToARGB(
+                        p0.0.offset(y0 as isize * stride[0] as isize),
+                        stride[0],
+                        p1.0.offset(y0 as isize * stride[1] as isize),
+                        stride[1],
+                        p2.0.offset(y0 as isize * stride[2] as isize),
+                        stride[2],
+                        dst.0.add(y0 * bytes_per_row),
+                        bytes_per_row as _,
+                        width as _,
+                        sh as _,
+                    )
+                });
+            }
+            (Chroma::I444, ImageFormat::ABGR) => {
+                convert::parallel_stripes(width, height, |y0, sh| unsafe {
+                    super::I444ToABGR(
+                        p0.0.offset(y0 as isize * stride[0] as isize),
+                        stride[0],
+                        p1.0.offset(y0 as isize * stride[1] as isize),
+                        stride[1],
+                        p2.0.offset(y0 as isize * stride[2] as isize),
+                        stride[2],
+                        dst.0.add(y0 * bytes_per_row),
+                        bytes_per_row as _,
+                        width as _,
+                        sh as _,
+                    )
+                });
+            }
+            // (Chroma::I444, ImageFormat::Raw), new version libyuv have I444ToRAW
+            _ => log::error!("unsupported pixfmt: {:?}", self.chroma()),
         }
     }
     fn data(&self) -> (&[u8], &[u8], &[u8]) {

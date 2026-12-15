@@ -315,6 +315,8 @@ const BLOCKED_CONFIG_OPTIONS: &[&str] = &[
     "rendezvous-servers",
     keys::OPTION_API_SERVER,
     keys::OPTION_RELAY_SERVER,
+    keys::OPTION_ALLOW_BUILTIN_SERVER,
+    keys::OPTION_ALLOW_RELAY_SERVER,
     keys::OPTION_KEY,
     keys::OPTION_ICE_SERVERS,
     // Transport security.

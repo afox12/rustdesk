@@ -755,9 +755,11 @@ impl VideoQoS {
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Scale per-interval bitrate recovery step with base_bitrate so 2K/4K
+        // streams recover smoothly without stalling at 150kbps / 3s.
+        let max_step_kbps = (self.base_bitrate / 8).max(150);
+        let ratio_add_step = if current_bitrate > 0 {
+            Some((current_bitrate + max_step_kbps) as f32 * current_ratio / current_bitrate as f32)
         } else {
             None
         };
@@ -785,12 +787,9 @@ impl VideoQoS {
         }
 
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
-                && current_ratio >= BR_SPEED
-            {
-                v = ratio_add_150kbps;
+        if let Some(ratio_add_step) = ratio_add_step {
+            if v > ratio_add_step && ratio_add_step > current_ratio && current_ratio >= BR_SPEED {
+                v = ratio_add_step;
             }
         }
 

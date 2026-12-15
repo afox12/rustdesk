@@ -1939,6 +1939,22 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                   title: 'ID/Relay Server',
                   onTap: () => showServerSettings(gFFI.dialogManager, setState),
                 ),
+              if (!hideServer && !isWeb) divider,
+              if (!hideServer && !isWeb)
+                switchWidget(
+                  Icons.public_outlined,
+                  'Use built-in public server',
+                  'allow-builtin-server-tip',
+                  kOptionAllowBuiltinServer,
+                ),
+              if (!hideServer && !isWeb) divider,
+              if (!hideServer && !isWeb)
+                switchWidget(
+                  Icons.swap_horiz_outlined,
+                  'Allow relay server',
+                  'allow-relay-server-tip',
+                  kOptionAllowRelayServer,
+                ),
               if (!hideProxy && !hideServer) divider,
               if (!hideProxy)
                 listTile(

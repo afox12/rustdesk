@@ -392,7 +392,8 @@ impl HwRamDecoderImage<'_> {
         rgb.raw.resize(rgb.h * bytes_per_row, 0);
         match frame.pixfmt {
             AVPixelFormat::AV_PIX_FMT_NV12 => {
-                // I420ToARGB is much faster than NV12ToARGB in tests on Windows
+                // I420ToARGB is much faster than NV12ToARGB in tests on Windows;
+                // fuse NV12->I420 and I420->ARGB per stripe to stay hot in L2/L3 cache.
                 if cfg!(windows) {
                     let Ok((linesize_i420, offset_i420, len_i420)) = ffmpeg_linesize_offset_length(
                         AVPixelFormat::AV_PIX_FMT_YUV420P,
@@ -402,40 +403,63 @@ impl HwRamDecoderImage<'_> {
                     ) else {
                         bail!("failed to get i420 linesize, offset, length");
                     };
-                    i420.resize(len_i420 as _, 0);
-                    let i420_offset_y = unsafe { i420.as_ptr().add(0) as _ };
-                    let i420_offset_u = unsafe { i420.as_ptr().add(offset_i420[0] as _) as _ };
-                    let i420_offset_v = unsafe { i420.as_ptr().add(offset_i420[1] as _) as _ };
-                    call_yuv!(NV12ToI420(
-                        frame.data[0].as_ptr(),
-                        frame.linesize[0],
-                        frame.data[1].as_ptr(),
-                        frame.linesize[1],
-                        i420_offset_y,
-                        linesize_i420[0],
-                        i420_offset_u,
-                        linesize_i420[1],
-                        i420_offset_v,
-                        linesize_i420[2],
-                        width,
-                        height,
-                    ));
                     let f = match rgb.fmt() {
                         ImageFormat::ARGB => I420ToARGB,
                         ImageFormat::ABGR => I420ToABGR,
                         _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
                     };
-                    call_yuv!(f(
-                        i420_offset_y,
-                        linesize_i420[0],
-                        i420_offset_u,
-                        linesize_i420[1],
-                        i420_offset_v,
-                        linesize_i420[2],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        width,
-                        height,
+                    i420.resize(len_i420 as _, 0);
+                    let src_y = crate::convert::SendPtr(frame.data[0].as_ptr());
+                    let src_uv = crate::convert::SendPtr(frame.data[1].as_ptr());
+                    let i420_y = crate::convert::SendMutPtr(i420.as_mut_ptr());
+                    let i420_u =
+                        crate::convert::SendMutPtr(unsafe { i420.as_mut_ptr().add(offset_i420[0] as _) });
+                    let i420_v =
+                        crate::convert::SendMutPtr(unsafe { i420.as_mut_ptr().add(offset_i420[1] as _) });
+                    let dst = crate::convert::SendMutPtr(rgb.raw.as_mut_ptr());
+                    let src_ls0 = frame.linesize[0];
+                    let src_ls1 = frame.linesize[1];
+                    call_yuv!(crate::convert::parallel_stripes(
+                        width as _,
+                        height as _,
+                        |y0, sh| unsafe {
+                            let uv_y = (y0 >> 1) as isize;
+                            let y_off = y0 as isize;
+                            let sy = src_y.0.offset(y_off * src_ls0 as isize);
+                            let suv = src_uv.0.offset(uv_y * src_ls1 as isize);
+                            let dy = i420_y.0.offset(y_off * linesize_i420[0] as isize);
+                            let du = i420_u.0.offset(uv_y * linesize_i420[1] as isize);
+                            let dv = i420_v.0.offset(uv_y * linesize_i420[2] as isize);
+                            let r = NV12ToI420(
+                                sy,
+                                src_ls0,
+                                suv,
+                                src_ls1,
+                                dy,
+                                linesize_i420[0],
+                                du,
+                                linesize_i420[1],
+                                dv,
+                                linesize_i420[2],
+                                width,
+                                sh as _,
+                            );
+                            if r != 0 {
+                                return r;
+                            }
+                            f(
+                                dy,
+                                linesize_i420[0],
+                                du,
+                                linesize_i420[1],
+                                dv,
+                                linesize_i420[2],
+                                dst.0.add(y0 * bytes_per_row),
+                                bytes_per_row as _,
+                                width,
+                                sh as _,
+                            )
+                        }
                     ));
                 } else {
                     let f = match rgb.fmt() {
@@ -443,15 +467,27 @@ impl HwRamDecoderImage<'_> {
                         ImageFormat::ABGR => NV12ToABGR,
                         _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
                     };
-                    call_yuv!(f(
-                        frame.data[0].as_ptr(),
-                        frame.linesize[0],
-                        frame.data[1].as_ptr(),
-                        frame.linesize[1],
-                        rgb.raw.as_mut_ptr(),
-                        bytes_per_row as _,
-                        width,
-                        height,
+                    let src_y = crate::convert::SendPtr(frame.data[0].as_ptr());
+                    let src_uv = crate::convert::SendPtr(frame.data[1].as_ptr());
+                    let dst = crate::convert::SendMutPtr(rgb.raw.as_mut_ptr());
+                    let src_ls0 = frame.linesize[0];
+                    let src_ls1 = frame.linesize[1];
+                    call_yuv!(crate::convert::parallel_stripes(
+                        width as _,
+                        height as _,
+                        |y0, sh| unsafe {
+                            let uv_y = (y0 >> 1) as isize;
+                            f(
+                                src_y.0.offset(y0 as isize * src_ls0 as isize),
+                                src_ls0,
+                                src_uv.0.offset(uv_y * src_ls1 as isize),
+                                src_ls1,
+                                dst.0.add(y0 * bytes_per_row),
+                                bytes_per_row as _,
+                                width,
+                                sh as _,
+                            )
+                        }
                     ));
                 }
             }
@@ -461,17 +497,31 @@ impl HwRamDecoderImage<'_> {
                     ImageFormat::ABGR => I420ToABGR,
                     _ => bail!("unsupported format: {:?} -> {:?}", frame.pixfmt, rgb.fmt()),
                 };
-                call_yuv!(f(
-                    frame.data[0].as_ptr(),
-                    frame.linesize[0],
-                    frame.data[1].as_ptr(),
-                    frame.linesize[1],
-                    frame.data[2].as_ptr(),
-                    frame.linesize[2],
-                    rgb.raw.as_mut_ptr(),
-                    bytes_per_row as _,
-                    width,
-                    height,
+                let src_y = crate::convert::SendPtr(frame.data[0].as_ptr());
+                let src_u = crate::convert::SendPtr(frame.data[1].as_ptr());
+                let src_v = crate::convert::SendPtr(frame.data[2].as_ptr());
+                let dst = crate::convert::SendMutPtr(rgb.raw.as_mut_ptr());
+                let ls0 = frame.linesize[0];
+                let ls1 = frame.linesize[1];
+                let ls2 = frame.linesize[2];
+                call_yuv!(crate::convert::parallel_stripes(
+                    width as _,
+                    height as _,
+                    |y0, sh| unsafe {
+                        let uv_y = (y0 >> 1) as isize;
+                        f(
+                            src_y.0.offset(y0 as isize * ls0 as isize),
+                            ls0,
+                            src_u.0.offset(uv_y * ls1 as isize),
+                            ls1,
+                            src_v.0.offset(uv_y * ls2 as isize),
+                            ls2,
+                            dst.0.add(y0 * bytes_per_row),
+                            bytes_per_row as _,
+                            width,
+                            sh as _,
+                        )
+                    }
                 ));
             }
         }

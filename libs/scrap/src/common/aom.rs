@@ -164,6 +164,17 @@ mod webrtc {
             AV1E_SET_TILE_COLUMNS
         };
         call_ctl!(ctx, tile_set, tile_log2(cfg.g_threads));
+        if tile_set == AV1E_SET_TILE_COLUMNS
+            && cfg.g_threads >= 4
+            && cfg.g_w.saturating_mul(cfg.g_h) >= 2560 * 1440
+        {
+            let tile_rows: u32 = if cfg.g_h >= 2160 && cfg.g_threads >= 8 {
+                2
+            } else {
+                1
+            };
+            call_ctl!(ctx, AV1E_SET_TILE_ROWS, tile_rows);
+        }
         call_ctl!(ctx, AV1E_SET_ROW_MT, 1);
         call_ctl!(ctx, AV1E_SET_ENABLE_OBMC, 0);
         call_ctl!(ctx, AV1E_SET_NOISE_SENSITIVITY, 0);
