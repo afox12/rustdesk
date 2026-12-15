@@ -1934,6 +1934,23 @@ mod tests {
         };
         let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
         let reported = request("reported-relay.example:21117", uuid);
+        assert!(mediator.check_relay_request(&reported, now).is_err());
+
+        struct AllowRelayGuard;
+        impl Drop for AllowRelayGuard {
+            fn drop(&mut self) {
+                config::OVERWRITE_SETTINGS
+                    .write()
+                    .unwrap()
+                    .remove(base::config::keys::OPTION_ALLOW_RELAY_SERVER);
+            }
+        }
+        config::OVERWRITE_SETTINGS.write().unwrap().insert(
+            base::config::keys::OPTION_ALLOW_RELAY_SERVER.to_owned(),
+            "Y".to_owned(),
+        );
+        let _allow_relay = AllowRelayGuard;
+
         assert!(mediator.check_relay_request(&reported, now).is_ok());
         let unknown = request("other-host.example:21117", uuid);
         assert!(mediator.check_relay_request(&unknown, now).is_err());
