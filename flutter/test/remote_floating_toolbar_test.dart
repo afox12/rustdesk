@@ -129,4 +129,118 @@ void main() {
       expect(leftPlacement.openSubmenuLeft, isFalse);
     });
   });
+
+  group('FloatingSubmenuAnchor alignment', () {
+    testWidgets(
+      'keeps right edge flush to primary menu when opening left regardless of submenu width',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 720);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final narrowController = MenuController();
+        final wideController = MenuController();
+        final primaryKey = GlobalKey();
+        final narrowItemKey = GlobalKey();
+        final wideItemKey = GlobalKey();
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Stack(
+                children: [
+                  Positioned(
+                    left: 980,
+                    top: 120,
+                    width: kFloatingMenuWidth,
+                    child: Container(
+                      key: primaryKey,
+                      padding: const EdgeInsets.all(6),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          FloatingSubmenuAnchor(
+                            controller: narrowController,
+                            openLeft: true,
+                            menuChildren: [
+                              MenuItemButton(
+                                onPressed: () {},
+                                child: SizedBox(
+                                  key: narrowItemKey,
+                                  width: 80,
+                                  child: const Text('Chat'),
+                                ),
+                              ),
+                            ],
+                            builder: (context, controller, child) => SizedBox(
+                              height: 34,
+                              child: TextButton(
+                                onPressed: () => controller.open(),
+                                child: const Text('Narrow'),
+                              ),
+                            ),
+                          ),
+                          FloatingSubmenuAnchor(
+                            controller: wideController,
+                            openLeft: true,
+                            menuChildren: [
+                              MenuItemButton(
+                                onPressed: () {},
+                                child: SizedBox(
+                                  key: wideItemKey,
+                                  width: 260,
+                                  child: const Text('Very wide display settings'),
+                                ),
+                              ),
+                            ],
+                            builder: (context, controller, child) => SizedBox(
+                              height: 34,
+                              child: TextButton(
+                                onPressed: () => controller.open(),
+                                child: const Text('Wide'),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+
+        final primaryRect = tester.getRect(find.byKey(primaryKey));
+
+        narrowController.open();
+        await tester.pumpAndSettle();
+        final narrowPanelRect = tester.getRect(
+          find.ancestor(
+            of: find.byKey(narrowItemKey),
+            matching: find.byType(Material),
+          ).first,
+        );
+        final narrowGap = primaryRect.left - narrowPanelRect.right;
+        expect(narrowGap, greaterThanOrEqualTo(0.0));
+        expect(narrowGap, lessThanOrEqualTo(16.0));
+        narrowController.close();
+        await tester.pumpAndSettle();
+
+        wideController.open();
+        await tester.pumpAndSettle();
+        final widePanelRect = tester.getRect(
+          find.ancestor(
+            of: find.byKey(wideItemKey),
+            matching: find.byType(Material),
+          ).first,
+        );
+        final wideGap = primaryRect.left - widePanelRect.right;
+        expect(wideGap, greaterThanOrEqualTo(0.0));
+        expect(wideGap, lessThanOrEqualTo(16.0));
+        expect((narrowGap - wideGap).abs(), lessThanOrEqualTo(2.0));
+      },
+    );
+  });
 }

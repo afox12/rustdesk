@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 const double kFloatingButtonSize = 44.0;
 const double kFloatingMenuWidth = 216.0;
 const double kFloatingMenuGap = 8.0;
+const double kFloatingSubmenuGap = 12.0;
 const double kFloatingMenuEdgePadding = 8.0;
 const double kFloatingFractionMin = 0.06;
 const double kFloatingFractionMax = 0.94;
@@ -204,4 +205,62 @@ class FloatingMenuScope extends InheritedWidget {
   @override
   bool updateShouldNotify(FloatingMenuScope oldWidget) =>
       openSubmenuLeft != oldWidget.openSubmenuLeft;
+}
+
+class FloatingSubmenuAnchor extends StatelessWidget {
+  final MenuController controller;
+  final bool openLeft;
+  final MenuStyle? style;
+  final VoidCallback? onOpen;
+  final List<Widget> menuChildren;
+  final MenuAnchorChildBuilder builder;
+
+  const FloatingSubmenuAnchor({
+    Key? key,
+    required this.controller,
+    required this.openLeft,
+    this.style,
+    this.onOpen,
+    required this.menuChildren,
+    required this.builder,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final originalDir = Directionality.of(context);
+    final baseStyle = style ?? const MenuStyle();
+    final alignedStyle = baseStyle.copyWith(
+      alignment: openLeft ? Alignment.topLeft : Alignment.topRight,
+    );
+    const alignmentOffset = Offset(kFloatingSubmenuGap, 0);
+
+    final anchor = MenuAnchor(
+      controller: controller,
+      alignmentOffset: alignmentOffset,
+      style: alignedStyle,
+      onOpen: onOpen,
+      menuChildren: openLeft
+          ? menuChildren
+              .map((child) => Directionality(
+                    textDirection: originalDir,
+                    child: child,
+                  ))
+              .toList()
+          : menuChildren,
+      builder: (context, controller, child) {
+        final built = builder(context, controller, child);
+        if (!openLeft) return built;
+        return Directionality(
+          textDirection: originalDir,
+          child: built,
+        );
+      },
+    );
+
+    if (!openLeft) return anchor;
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: anchor,
+    );
+  }
 }
