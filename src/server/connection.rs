@@ -5016,7 +5016,22 @@ impl Connection<'_> {
                     let mut record_changed = true;
                     #[cfg(windows)]
                     if virtual_display_manager::amyuni_idd::is_my_display(&name) {
-                        record_changed = false;
+                        let w = r.width as u32;
+                        let h = r.height as u32;
+                        std::thread::spawn(move || {
+                            if let Err(e) =
+                                virtual_display_manager::amyuni_idd::change_resolution(&name, w, h)
+                            {
+                                log::error!(
+                                    "Failed to change virtual display resolution '{}' to ({},{}): {:?}",
+                                    &name,
+                                    w,
+                                    h,
+                                    e
+                                );
+                            }
+                        });
+                        return;
                     }
                     #[cfg(not(target_os = "macos"))]
                     let scale = 1.0;

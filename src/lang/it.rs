@@ -838,5 +838,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Allow relay server", ""),
         ("allow-builtin-server-tip", ""),
         ("allow-relay-server-tip", ""),
+        ("Follow controller resolution", ""),
    ].iter().cloned().collect();
 }

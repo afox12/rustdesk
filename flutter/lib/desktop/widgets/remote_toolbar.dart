@@ -247,6 +247,7 @@ class ToolbarState {
 
   RxBool collapse = false.obs;
   RxBool hide = false.obs;
+  RxBool followLocalResolution = false.obs;
 
   // Track initialization state to prevent flickering
   final RxBool initialized = false.obs;
@@ -278,20 +279,34 @@ class ToolbarState {
     _isInitializing = true;
 
     try {
-      // Load both states in parallel for better performance
+      // Load states in parallel for better performance
       final results = await Future.wait([
         bind.sessionGetToggleOption(
             sessionId: sessionId, arg: kOptionCollapseToolbar),
         bind.sessionGetToggleOption(
             sessionId: sessionId, arg: kOptionHideToolbar),
       ]);
+      final followRes = (await bind.sessionGetOption(
+              sessionId: sessionId, arg: kOptionFollowLocalResolution)) ??
+          '';
 
       collapse.value = results[0] ?? false;
       hide.value = results[1] ?? false;
+      followLocalResolution.value = followRes == 'Y';
     } finally {
       _isInitializing = false;
       initialized.value = true;
     }
+  }
+
+  Future<void> setFollowLocalResolution(
+      SessionID sessionId, bool enabled) async {
+    followLocalResolution.value = enabled;
+    await bind.sessionPeerOption(
+      sessionId: sessionId,
+      name: kOptionFollowLocalResolution,
+      value: enabled ? 'Y' : 'N',
+    );
   }
 
   switchCollapse(SessionID sessionId) async {
@@ -461,7 +476,8 @@ class RemoteToolbar extends StatefulWidget {
   State<RemoteToolbar> createState() => _RemoteToolbarState();
 }
 
-class _RemoteToolbarState extends State<RemoteToolbar> {
+class _RemoteToolbarState extends State<RemoteToolbar>
+    with WidgetsBindingObserver {
   late Debouncer<int> _debouncerHide;
   bool _isCursorOverImage = false;
   final _fraction = 0.35.obs;
@@ -476,6 +492,12 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   bool _pendingDockingOptionSync = false;
   int _dockingOptionSyncSerial = 0;
   int _dragEpoch = 0;
+  Worker? _followResWorker;
+  Timer? _followResTimer;
+  int? _lastFollowResDisplay;
+  int? _lastFollowResW;
+  int? _lastFollowResH;
+  DateTime? _lastFollowResAt;
 
   static FloatingDockEdge _toFloatingEdge(_ToolbarEdge e) {
     switch (e) {
@@ -630,6 +652,17 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   @override
   initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    ffiModel.addListener(_onFfiModelChanged);
+    _followResWorker = ever(widget.state.followLocalResolution, (enabled) {
+      if (enabled == true) {
+        _lastFollowResAt = null;
+        _followResTimer?.cancel();
+        _syncVirtualDisplayToLocalResolution();
+      } else {
+        _followResTimer?.cancel();
+      }
+    });
 
     final cached = _cachedToolbarDockingOptions(widget.ffi.sessionId);
     if (cached != null) {
@@ -642,7 +675,10 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _syncDockingOptions(force: cached == null);
       // Initialize toolbar states (collapse, hide) from session options
-      widget.state.init(widget.ffi.sessionId);
+      await widget.state.init(widget.ffi.sessionId);
+      if (mounted && widget.state.followLocalResolution.isTrue) {
+        _scheduleFollowLocalResolutionSync();
+      }
     });
 
     _debouncerHide = Debouncer<int>(
@@ -661,9 +697,116 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     });
   }
 
+  void _onFfiModelChanged() {
+    if (widget.state.followLocalResolution.isTrue) {
+      _scheduleFollowLocalResolutionSync();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    if (widget.state.followLocalResolution.isTrue) {
+      _scheduleFollowLocalResolutionSync();
+    }
+  }
+
+  void _scheduleFollowLocalResolutionSync() {
+    _followResTimer?.cancel();
+    _followResTimer = Timer(const Duration(milliseconds: 450), () {
+      if (mounted) {
+        _syncVirtualDisplayToLocalResolution();
+      }
+    });
+  }
+
+  Future<Resolution?> _queryLocalControllerResolution() async {
+    if (bind.mainCurrentIsWayland()) {
+      try {
+        final window = await window_size.getWindowInfo();
+        final screen = window.screen;
+        if (screen != null) {
+          return Resolution(
+            screen.frame.width.toInt(),
+            screen.frame.height.toInt(),
+          );
+        }
+      } catch (e) {
+        debugPrint('Failed to get local resolution on Wayland: $e');
+      }
+      return null;
+    }
+    final mainDisplay = bind.mainGetMainDisplay();
+    if (mainDisplay.isEmpty) return null;
+    try {
+      final display = json.decode(mainDisplay);
+      if (display['w'] != null && display['h'] != null) {
+        if (isWeb && display['scaleFactor'] != null) {
+          return Resolution(
+            (display['w'] / display['scaleFactor']).toInt(),
+            (display['h'] / display['scaleFactor']).toInt(),
+          );
+        }
+        return Resolution(display['w'], display['h']);
+      }
+    } catch (e) {
+      debugPrint('Failed to decode $mainDisplay, $e');
+    }
+    return null;
+  }
+
+  Future<void> _syncVirtualDisplayToLocalResolution() async {
+    if (!mounted ||
+        widget.state.followLocalResolution.isFalse ||
+        !ffiModel.keyboard ||
+        pi.currentDisplay == kAllDisplayValue ||
+        !ffiModel.isVirtualDisplayResolution) {
+      return;
+    }
+    final local = await _queryLocalControllerResolution();
+    if (!mounted || local == null) return;
+    if (local.width < 320 ||
+        local.height < 200 ||
+        local.width > 7680 ||
+        local.height > 4320) {
+      return;
+    }
+    final rect = ffiModel.rect;
+    if (rect != null) {
+      final scale = pi.scaleOfDisplay(pi.currentDisplay);
+      final curW = (rect.width / scale).round();
+      final curH = (rect.height / scale).round();
+      if (curW == local.width && curH == local.height) {
+        return;
+      }
+    }
+    final now = DateTime.now();
+    if (_lastFollowResDisplay == pi.currentDisplay &&
+        _lastFollowResW == local.width &&
+        _lastFollowResH == local.height &&
+        _lastFollowResAt != null &&
+        now.difference(_lastFollowResAt!) < const Duration(seconds: 5)) {
+      return;
+    }
+    _lastFollowResDisplay = pi.currentDisplay;
+    _lastFollowResW = local.width;
+    _lastFollowResH = local.height;
+    _lastFollowResAt = now;
+    await bind.sessionChangeResolution(
+      sessionId: widget.ffi.sessionId,
+      display: pi.currentDisplay,
+      width: local.width,
+      height: local.height,
+    );
+  }
+
   @override
   void didUpdateWidget(covariant RemoteToolbar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.ffi.ffiModel != widget.ffi.ffiModel) {
+      oldWidget.ffi.ffiModel.removeListener(_onFfiModelChanged);
+      widget.ffi.ffiModel.addListener(_onFfiModelChanged);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       await _syncDockingOptions(force: false);
     });
@@ -682,6 +825,10 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
   @override
   dispose() {
     ++_dockingOptionSyncSerial;
+    _followResTimer?.cancel();
+    _followResWorker?.dispose();
+    ffiModel.removeListener(_onFfiModelChanged);
+    WidgetsBinding.instance.removeObserver(this);
     _closeActiveSubmenu();
     widget.onEnterOrLeaveImageCleaner(identityHashCode(this));
     super.dispose();
@@ -1917,6 +2064,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           _ResolutionsMenu(
             id: widget.id,
             ffi: widget.ffi,
+            state: widget.state,
             screenAdjustor: _screenAdjustor,
           ),
         if (showVirtualDisplayMenu(ffi) && ffi.connType == ConnType.defaultConn)
@@ -2367,12 +2515,14 @@ class _RectValueThumbShape extends SliderComponentShape {
 class _ResolutionsMenu extends StatefulWidget {
   final String id;
   final FFI ffi;
+  final ToolbarState state;
   final ScreenAdjustor screenAdjustor;
 
   _ResolutionsMenu({
     Key? key,
     required this.id,
     required this.ffi,
+    required this.state,
     required this.screenAdjustor,
   }) : super(key: key);
 
@@ -2435,6 +2585,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return _SubmenuButton(
       ffi: widget.ffi,
       menuChildren: <Widget>[
+            _FollowLocalResolutionMenuButton(context, isVirtualDisplay),
             _OriginalResolutionMenuButton(context, showOriginalBtn),
             _FitLocalResolutionMenuButton(context, showFitLocalBtn),
             _customResolutionMenuButton(context, isVirtualDisplay),
@@ -2531,10 +2682,30 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
 
     if (w != null && h != null) {
+      if (widget.state.followLocalResolution.isTrue) {
+        await widget.state.setFollowLocalResolution(ffi.sessionId, false);
+      }
       if (w != rect?.width.toInt() || h != rect?.height.toInt()) {
         await _changeResolution(w, h);
       }
     }
+  }
+
+  Future<void> _applyCustomResolution() async {
+    if (pi.currentDisplay == kAllDisplayValue) {
+      return;
+    }
+    final w = int.tryParse(_customWidth.text.trim());
+    final h = int.tryParse(_customHeight.text.trim());
+    if (w == null || h == null || w < 320 || h < 200 || w > 7680 || h > 4320) {
+      return;
+    }
+    stateGlobal.setLastResolutionGroupValue(
+        widget.id, pi.currentDisplay, _kCustomResolutionValue);
+    if (widget.state.followLocalResolution.isTrue) {
+      await widget.state.setFollowLocalResolution(ffi.sessionId, false);
+    }
+    await _changeResolution(w, h);
   }
 
   _changeResolution(int w, int h) async {
@@ -2568,6 +2739,24 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     });
   }
 
+  Widget _FollowLocalResolutionMenuButton(
+      BuildContext context, bool isVirtualDisplay) {
+    if (!isVirtualDisplay) return Offstage();
+    return Obx(() => CkbMenuButton(
+          value: widget.state.followLocalResolution.value,
+          onChanged: (bool? value) async {
+            final enabled = value ?? false;
+            await widget.state.setFollowLocalResolution(ffi.sessionId, enabled);
+          },
+          ffi: widget.ffi,
+          child: Text(
+            _localResolution != null
+                ? '${translate('Follow controller resolution')} (${_localResolution!.width}x${_localResolution!.height})'
+                : translate('Follow controller resolution'),
+          ),
+        ));
+  }
+
   Widget _OriginalResolutionMenuButton(
       BuildContext context, bool showOriginalBtn) {
     final display = pi.tryGetDisplayIfNotAllDisplay();
@@ -2582,8 +2771,12 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     return Offstage(
       offstage: !showOriginalBtn,
       child: MenuButton(
-        onPressed: () =>
-            _changeResolution(display.originalWidth, display.originalHeight),
+        onPressed: () async {
+          if (widget.state.followLocalResolution.isTrue) {
+            await widget.state.setFollowLocalResolution(ffi.sessionId, false);
+          }
+          _changeResolution(display.originalWidth, display.originalHeight);
+        },
         ffi: widget.ffi,
         child: Text(
             '${translate('resolution_original_tip')} ${display.originalWidth}x${display.originalHeight}'),
@@ -2618,6 +2811,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
         onChanged: (String? value) => _onChanged(value),
         ffi: widget.ffi,
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             Text('${translate('resolution_custom_tip')} '),
             SizedBox(
@@ -2628,6 +2822,22 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
             SizedBox(
               width: _kCustomResolutionEditingWidth,
               child: _resolutionInput(_customHeight),
+            ),
+            const SizedBox(width: 4),
+            InkWell(
+              borderRadius: BorderRadius.circular(4),
+              onTap: _applyCustomResolution,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                child: Text(
+                  translate('Apply'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -2643,6 +2853,7 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
         contentPadding: EdgeInsets.fromLTRB(3, 3, 3, 3),
       ),
       keyboardType: TextInputType.number,
+      onSubmitted: (_) => _applyCustomResolution(),
       inputFormatters: <TextInputFormatter>[
         FilteringTextInputFormatter.digitsOnly,
         LengthLimitingTextInputFormatter(4),
@@ -3358,12 +3569,9 @@ class _IconSubmenuButtonState extends State<_IconSubmenuButton> {
         );
     final floatingScope = FloatingMenuScope.maybeOf(context);
     if (floatingScope != null) {
-      final alignmentOffset = floatingScope.openSubmenuLeft
-          ? const Offset(-kFloatingMenuWidth - 8, -34)
-          : const Offset(kFloatingMenuWidth - 12, -34);
-      return MenuAnchor(
+      return FloatingSubmenuAnchor(
         controller: _floatingMenuController,
-        alignmentOffset: alignmentOffset,
+        openLeft: floatingScope.openSubmenuLeft,
         style: widget.menuStyle ?? _ToolbarTheme.defaultMenuStyle(context),
         onOpen: () => floatingScope.onSubmenuOpen(_floatingMenuController),
         menuChildren: widget

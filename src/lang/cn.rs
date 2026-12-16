@@ -838,5 +838,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Allow relay server", "允许使用中转服务器"),
         ("allow-builtin-server-tip", "关闭时，未配置自定义服务器将不会连接内置公共服务器。"),
         ("allow-relay-server-tip", "关闭时，连接仅使用直连方式，不回退到中转服务器。"),
+        ("Follow controller resolution", "跟随控制端分辨率"),
     ].iter().cloned().collect();
 }

@@ -108,6 +108,7 @@ pub const OPTION_FILE_TRANSFER_MAX_FILES: &str = "file-transfer-max-files";
 pub const OPTION_DISABLE_UDP: &str = "disable-udp";
 pub const OPTION_ALLOW_BUILTIN_SERVER: &str = "allow-builtin-server";
 pub const OPTION_ALLOW_RELAY_SERVER: &str = "allow-relay-server";
+pub const OPTION_FOLLOW_LOCAL_RESOLUTION: &str = "follow_local_resolution";
 pub const OPTION_SHOW_VIRTUAL_MOUSE: &str = "show-virtual-mouse";
 // joystick is the virtual mouse.
 // So `OPTION_SHOW_VIRTUAL_MOUSE` should also be set if `OPTION_SHOW_VIRTUAL_JOYSTICK` is set.
@@ -219,6 +220,7 @@ pub const KEYS_DISPLAY_SETTINGS: &[&str] = &[
     OPTION_SHOW_REMOTE_CURSOR,
     OPTION_FOLLOW_REMOTE_CURSOR,
     OPTION_FOLLOW_REMOTE_WINDOW,
+    OPTION_FOLLOW_LOCAL_RESOLUTION,
     OPTION_ZOOM_CURSOR,
     OPTION_SHOW_QUALITY_MONITOR,
     OPTION_DISABLE_AUDIO,

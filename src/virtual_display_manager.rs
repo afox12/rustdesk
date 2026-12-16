@@ -972,10 +972,100 @@ pub mod amyuni_idd {
             .any(|s| windows::is_device_name(s, name))
     }
 
+    const MONITORS_REG_PATH: &str =
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\usbmmIdd\Parameters\Monitors";
+
+    fn pick_custom_mode_slot(existing: &[Option<String>; 10], mode: &str) -> Option<usize> {
+        if existing.iter().any(|entry| entry.as_deref() == Some(mode)) {
+            return None;
+        }
+        existing
+            .iter()
+            .position(|entry| entry.as_deref().map_or(true, |s| s.trim().is_empty()))
+            .or(Some(existing.len() - 1))
+    }
+
+    fn register_custom_mode(w: u32, h: u32) -> ResultType<()> {
+        use winreg::{
+            enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE},
+            RegKey,
+        };
+        let mode = format!("{},{}", w, h);
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let (key, _) = hklm.create_subkey_with_flags(MONITORS_REG_PATH, KEY_READ | KEY_WRITE)?;
+        let mut existing: [Option<String>; 10] = Default::default();
+        for (i, slot) in existing.iter_mut().enumerate() {
+            *slot = key.get_value::<String, _>(i.to_string()).ok();
+        }
+        if let Some(slot_idx) = pick_custom_mode_slot(&existing, &mode) {
+            key.set_value(slot_idx.to_string(), &mode)?;
+        }
+        key.set_value("", &mode)?;
+        Ok(())
+    }
+
+    pub fn change_resolution(name: &str, w: u32, h: u32) -> ResultType<()> {
+        if w < 320 || h < 200 || w > 7680 || h > 4320 {
+            bail!("Invalid virtual display resolution: {}x{}", w, h);
+        }
+        let _l = LOCK.lock().unwrap();
+        if crate::platform::change_resolution(name, w as _, h as _).is_ok() {
+            return Ok(());
+        }
+        register_custom_mode(w, h)?;
+        if get_monitor_count() > 0 {
+            if let Err(e) = plug_monitor_(false, Some(Duration::from_millis(2_000))) {
+                log::warn!(
+                    "Amyuni unplug before applying custom resolution {}x{} failed: {}",
+                    w,
+                    h,
+                    e
+                );
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            plug_monitor_(true, Some(Duration::from_millis(3_000)))?;
+        }
+
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            let active = windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING));
+            if active.is_empty() {
+                continue;
+            }
+            let target = active
+                .iter()
+                .find(|d| windows::is_device_name(d, name))
+                .or_else(|| active.last());
+            if let Some(target_name) = target {
+                if crate::platform::change_resolution(target_name, w as _, h as _).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        bail!(
+            "Failed to apply custom virtual display resolution {}x{}",
+            w,
+            h
+        )
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        #[test]
+        fn pick_custom_mode_slot_reuses_existing_or_uses_free_slot() {
+            let mut slots: [Option<String>; 10] = Default::default();
+            for i in 0..9 {
+                slots[i] = Some(format!("{},{}", 1000 + i * 100, 800));
+            }
+            assert_eq!(pick_custom_mode_slot(&slots, "1500,800"), None);
+            assert_eq!(pick_custom_mode_slot(&slots, "2560,1600"), Some(9));
+            slots[9] = Some("2560,1600".to_owned());
+            assert_eq!(pick_custom_mode_slot(&slots, "2560,1600"), None);
+            assert_eq!(pick_custom_mode_slot(&slots, "3440,1440"), Some(9));
+        }
 
         #[test]
         fn restart_unplugs_only_the_recorded_amyuni_display() {
