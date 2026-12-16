@@ -1080,6 +1080,11 @@ pub fn check_software_update() {
     }
 }
 
+pub(crate) const UPDATE_GITHUB_OWNER: &str = "afox12";
+pub(crate) const UPDATE_GITHUB_REPO: &str = "rustdesk";
+const UPDATE_CHECK_API_URL: &str =
+    "https://api.github.com/repos/afox12/rustdesk/releases/latest";
+
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -1110,10 +1115,20 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     };
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [owner, repo, "releases", "tag", release_id]
+            if *owner == UPDATE_GITHUB_OWNER && *repo == UPDATE_GITHUB_REPO =>
+        {
+            *release_id
+        }
+        [owner, repo, "releases", "tag", release_id, ""]
+            if *owner == UPDATE_GITHUB_OWNER && *repo == UPDATE_GITHUB_REPO =>
+        {
+            *release_id
+        }
         _ => bail!(
-            "Update URL is not a RustDesk release tag URL: {}",
+            "Update URL is not a release tag URL for {}/{}: {}",
+            UPDATE_GITHUB_OWNER,
+            UPDATE_GITHUB_REPO,
             update_url
         ),
     };
@@ -1163,9 +1178,22 @@ fn clear_software_update_url() {
     *update_url = String::new();
 }
 
+fn extract_update_url_from_github_release(bytes: &[u8]) -> ResultType<String> {
+    let resp: Value = serde_json::from_slice(bytes)?;
+    if resp.get("draft").and_then(Value::as_bool) == Some(true)
+        || resp.get("prerelease").and_then(Value::as_bool) == Some(true)
+    {
+        bail!("Latest release is draft or prerelease");
+    }
+    let response_url = resp
+        .get("html_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("GitHub release response missing html_url"))?;
+    Ok(response_url.to_owned())
+}
+
 fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
+    let response_url = extract_update_url_from_github_release(&bytes)?;
     let release_id = release_id_from_update_url(&response_url)?;
     let latest_release_version = display_version_from_release_id(&release_id)?;
 
@@ -1187,25 +1215,30 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 }
 
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Because the url is always `https://api.github.com/repos/afox12/rustdesk/releases/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let url = UPDATE_CHECK_API_URL;
     let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
+    let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
     let is_tls_not_cached = tls_type.is_none();
     let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
-    {
+    let send_check = |tls_type| async move {
+        let client = create_http_client_async(tls_type, false);
+        client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header(reqwest::header::USER_AGENT, "rustdesk")
+            .send()
+            .await
+    };
+    let latest_release_response: ResultType<_> = match send_check(tls_type).await {
         Ok(resp) => Ok((tls_type, resp)),
         Err(err) => {
             if is_tls_not_cached && err.is_request() {
                 let tls_type = TlsType::NativeTls;
-                let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
+                match send_check(tls_type).await {
                     Ok(resp) => Ok((tls_type, resp)),
                     Err(err) => Err(err.into()),
                 }
@@ -1218,6 +1251,10 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
         Ok((used_tls_type, response)) => {
             upsert_tls_cache(tls_url, used_tls_type, false);
             let status = response.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                clear_software_update_url();
+                return Ok(());
+            }
             if !status.is_success() {
                 Err(anyhow!(
                     "Software update check failed with HTTP status: {status}"
@@ -3181,7 +3218,7 @@ mod tests {
 
     #[test]
     fn parses_stable_rustdesk_release_url() {
-        let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
+        let update_url = "https://github.com/afox12/rustdesk/releases/tag/v1.4.6";
 
         assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
@@ -3192,21 +3229,33 @@ mod tests {
     }
 
     #[test]
+    fn extracts_update_url_from_github_release_response() {
+        let payload = br#"{"url":"https://api.github.com/repos/afox12/rustdesk/releases/1","html_url":"https://github.com/afox12/rustdesk/releases/tag/v1.4.7","draft":false,"prerelease":false}"#;
+        let url = extract_update_url_from_github_release(payload).unwrap();
+        assert_eq!(url, "https://github.com/afox12/rustdesk/releases/tag/v1.4.7");
+        assert_eq!(release_id_from_update_url(&url).unwrap(), "v1.4.7");
+
+        let prerelease = br#"{"html_url":"https://github.com/afox12/rustdesk/releases/tag/nightly","draft":false,"prerelease":true}"#;
+        assert!(extract_update_url_from_github_release(prerelease).is_err());
+    }
+
+    #[test]
     fn rejects_untrusted_release_urls_and_unstable_versions() {
         for update_url in [
-            "http://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:8443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://user@github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://example.com/rustdesk/rustdesk/releases/tag/v1.4.6",
+            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
+            "http://github.com/afox12/rustdesk/releases/tag/v1.4.6",
+            "https://github.com:8443/afox12/rustdesk/releases/tag/v1.4.6",
+            "https://github.com:443/afox12/rustdesk/releases/tag/v1.4.6",
+            "https://user@github.com/afox12/rustdesk/releases/tag/v1.4.6",
+            "https://example.com/afox12/rustdesk/releases/tag/v1.4.6",
             "https://github.com/other/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/other/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/rustdesk/releases/download/v1.4.6/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6?x=1",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6#asset",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6/extra",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1%2F4%2F6",
-            "https://github.com/rustdesk/rustdesk/releases/tag/%2e%2e",
+            "https://github.com/afox12/other/releases/tag/v1.4.6",
+            "https://github.com/afox12/rustdesk/releases/download/v1.4.6/rustdesk.exe",
+            "https://github.com/afox12/rustdesk/releases/tag/v1.4.6?x=1",
+            "https://github.com/afox12/rustdesk/releases/tag/v1.4.6#asset",
+            "https://github.com/afox12/rustdesk/releases/tag/v1.4.6/extra",
+            "https://github.com/afox12/rustdesk/releases/tag/v1%2F4%2F6",
+            "https://github.com/afox12/rustdesk/releases/tag/%2e%2e",
         ] {
             assert!(release_id_from_update_url(update_url).is_err());
         }
