@@ -232,7 +232,10 @@ class FloatingSubmenuAnchor extends StatelessWidget {
     final alignedStyle = baseStyle.copyWith(
       alignment: openLeft ? Alignment.topLeft : Alignment.topRight,
     );
-    const alignmentOffset = Offset(kFloatingSubmenuGap, 0);
+    final alignmentOffset = Offset(
+      openLeft ? -kFloatingSubmenuGap : kFloatingSubmenuGap,
+      0,
+    );
 
     final anchor = MenuAnchor(
       controller: controller,
